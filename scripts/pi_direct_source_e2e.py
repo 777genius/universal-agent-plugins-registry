@@ -498,7 +498,8 @@ def require_unchanged_native_scope(root: Path, existed: bool,
 
 
 def run_case(cli: str, source_head: str, temp: Path, case: tuple,
-             scope: str, binary_seed: Path) -> dict:
+             scope: str, binary_seed: Path, *,
+             project_scope_guard: Callable[[Path, Path, bool, list, bool], None] | None = None) -> dict:
     case_id, name, source_path, revision, kind, repository = case
     require(kind in {"skill", "mcp", "mixed"}, "unsupported Pi materialization kind")
     if revision is None:
@@ -539,9 +540,12 @@ def run_case(cli: str, source_head: str, temp: Path, case: tuple,
     untouched_exists = untouched_root.exists()
     untouched_baseline = native_files(untouched_root)
     native_root.mkdir(parents=True, exist_ok=True)
-    def assert_scope_isolation() -> None:
-        require_unchanged_native_scope(
-            untouched_root, untouched_exists, untouched_baseline)
+    def assert_scope_isolation(*, removed: bool = False) -> None:
+        if scope == "project" and project_scope_guard is not None:
+            project_scope_guard(untouched_root, project, untouched_exists, untouched_baseline, removed)
+        else:
+            require_unchanged_native_scope(
+                untouched_root, untouched_exists, untouched_baseline)
     foreign_skill = native_root / "skills" / "foreign-neighbor" / "SKILL.md"
     foreign_skill_text = ("---\nname: foreign-neighbor\n"
                           "description: Existing unowned Pi skill\n---\n\nKeep intact.\n")
@@ -685,7 +689,7 @@ def run_case(cli: str, source_head: str, temp: Path, case: tuple,
         require_native_payload_present()
         require_expected_identity()
         call("remove", first["installation_id"], timeout=120)
-        assert_scope_isolation()
+        assert_scope_isolation(removed=True)
         require_removed_pi_extension_payload(
             native_root, verified_package_roots, surviving_extensions)
         if kind in {"skill", "mixed"}:
@@ -700,6 +704,7 @@ def run_case(cli: str, source_head: str, temp: Path, case: tuple,
                         first["installation_id"]
                         for x in call("list")["data"].get("installations", [])),
                 "removed Pi registration still active")
+        assert_scope_isolation(removed=True)
         require(original_user.read_text() == "unowned pi profile bytes\n" and
                 original_project.read_text() == "unowned project bytes\n",
                 "installer changed unowned sentinels")
