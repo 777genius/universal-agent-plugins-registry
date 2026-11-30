@@ -70,7 +70,7 @@ def isolated_cli_env(root: Path) -> dict[str, str]:
 
 
 
-def seed_verified_cli_cache(cli: str, scratch: Path) -> Path:
+def seed_verified_cli_cache(cli: str, scratch: Path, *, expected_version: str = "0.1.102") -> Path:
     """Download and verify the released CLI once, then clone its cache per case."""
     seed = scratch / "cli-seed"
     home = seed / "home"
@@ -99,8 +99,8 @@ def seed_verified_cli_cache(cli: str, scratch: Path) -> Path:
                 else "native-command")
         raise RuntimeError(
             f"isolated public CLI launcher failed: {kind}, exit={proc.returncode}")
-    require(proc.stdout.strip() == "agentplugins 0.1.102",
-            "isolated launcher did not resolve public CLI 0.1.102")
+    require(proc.stdout.strip() == f"agentplugins {expected_version}",
+            f"isolated launcher did not resolve public CLI {expected_version}")
     require(cache.is_dir() and
             any(p.is_file() for p in cache.rglob("*")) and
             all(not p.is_symlink() for p in cache.rglob("*")),
