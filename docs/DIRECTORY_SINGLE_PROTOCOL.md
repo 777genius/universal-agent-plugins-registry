@@ -1,4 +1,4 @@
-# Directory v1: one wire protocol, isolated signed feed lineages
+# Directory v1: one wire protocol, one existing signed Directory
 
 Owner clarification, 2026-11-15: preserve one existing signed Directory and
 signer. The old CLI 0.1.89 reader is no longer a compatibility requirement;
@@ -10,15 +10,25 @@ publication containing Pi can be rejected by old readers and must be preceded
 by verified supported-CLI and website readiness. Previously signed snapshots
 remain immutable. A separate modern signer is not required for this rollout.
 
+**Current interpretation (2026-12-01):** The November 15–16 single-feed owner
+clarification supersedes the earlier separate-modern-feed proposal below. Pi
+is already represented in the existing signed schema-1 catalog (snapshot 49).
+No second Directory, signer or Project grant is required. Keep the existing
+per-target upstream evidence requirement and community fallback. Direct-source
+installation and native lifecycle are separate from saved signed eligibility;
+see [#479](https://github.com/777genius/universal-agent-plugins-registry/issues/479)
+for exact remaining qualification, including the two upstream distributions.
+This clarification authorizes no signing, publication, trust-policy changes,
+or reduction of the original saved lifecycle acceptance gates.
+
 Owner decisions: 2026-11-06 (original legacy-only publication) and
 2026-11-10 (narrow modern-client-only exception). A design decision is
 **not** permission to sign or publish an unqualified release.
 
-## Currently published: legacy v1
+## Currently published: single v1
 
 The existing Ed25519-signed Directory at `registry/schemas/1/` remains
-the **only active production feed** until separately approved modern
-publication completes. Its immutable snapshots, trust key, publication
+the **only active production Directory feed** for supported clients. Its immutable snapshots, trust key, publication
 ledger/sequence, protected promotion, revocations, expiry, rollback floor
 and historical installation state must remain valid and unmodified.
 
@@ -30,7 +40,11 @@ installer floor to 0.1.102. No per-package Pi evidence is required; the
 installer checks each package. Upstream defaults keep per-target evidence,
 so Pi resolves to their community fallback. Pi gates below do not apply here.
 
-## Approved direction, but NOT approved for publication: modern v1
+## Historical proposal: separate modern v1 (superseded)
+
+The proposal below records the November 10 design history, not an active
+implementation or publication instruction. Do not create a second feed or
+signer based on it.
 
 The 2026-11-10 owner clarification supersedes the 2026-11-06 blanket
 ban on a second feed, **only for a separate modern-client signed v1
@@ -54,7 +68,12 @@ Native **project** placement is a separate capability/authorization
 decision of the installer; do not invent a signed Project scope that
 the v1 reader rejects.
 
-## Activation gates
+## Acceptance gates (historical wording retained)
+
+The original source, lifecycle, dependency, trust and publication evidence
+requirements remain tracked in #479; separate-modern-feed-specific steps 4–5
+below are historical, not instructions to create another feed. Do not count
+community direct-source or synthetic saved tests as signed production PASS.
 
 1. Review exact immutable package sources, compatible mandatory Skills
    and MCP transports, and client-specific authentication. Preserve
