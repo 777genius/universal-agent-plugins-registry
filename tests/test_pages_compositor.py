@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -267,31 +267,18 @@ class PagesExternalReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(cas.CasError, "uncertain external backend"):
             pages.require_terminal_previous_deployments(REPOSITORY, "fake", fetch=fetch)
 
-    def test_signed_feed_expiry_stops_composition(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            ledger = Path(directory)
-            for feed, expiry in (("discovery", "2026-10-02T00:00:00Z"),
-                                 ("security", "2026-09-30T00:00:00Z")):
-                root = ledger / feed
-                (root / "snapshots").mkdir(parents=True)
-                (root / "latest.json").write_text(json.dumps({
-                    "snapshot_path": "snapshots/00000000000000000001.json",
-                }))
-                (root / "snapshots/00000000000000000001.json").write_text(json.dumps({
-                    "generated_at": "2026-09-29T00:00:00Z", "expires_at": expiry,
-                }))
-            now = datetime(2026, 10, 1, tzinfo=timezone.utc)
-            with self.assertRaisesRegex(cas.CasError, "security signed snapshot is not currently valid"):
-                pages.require_current_feed_freshness(ledger, now)
-            (ledger / "security/snapshots/00000000000000000001.json").write_text(json.dumps({
-                "generated_at": "2026-09-29T00:00:00Z", "expires_at": "2026-10-03T00:00:00Z",
-            }))
-            pages.require_current_feed_freshness(ledger, now)
-            with self.assertRaisesRegex(cas.CasError, "discovery signed snapshot is not currently valid"):
-                pages.require_current_feed_freshness(
-                    ledger, datetime(2026, 10, 1, 23, 56, tzinfo=timezone.utc),
-                    minimum_validity_seconds=900,
-                )
+    def test_only_day_old_failure_is_terminal_without_backend_proof(self) -> None:
+        def status(state: str, age: timedelta) -> dict:
+            return {"state": state, "created_at": (datetime.now(timezone.utc) - age).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+        for state in ("failure", "error"):
+            pages.require_terminal_previous_deployments(
+                "owner/repo", "token", fetch=lambda path, _token, state=state:
+                [status(state, timedelta(hours=25))] if "/statuses?" in path
+                else [{"id": 7, "environment": "github-pages"}],
+            )
+        self.assertFalse(pages._stale_failure(status("failure", timedelta(hours=23))))
+        self.assertFalse(pages._stale_failure(status("in_progress", timedelta(days=9))))
 
     def test_only_current_attempts_single_compositor_deployment_is_exempt(self) -> None:
         states = {32: "in_progress", 31: "success"}

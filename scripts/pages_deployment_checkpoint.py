@@ -170,6 +170,9 @@ def _valid_receipt(receipt: object, repository: str) -> bool:
                 and type(evidence["status_id"]) is int and evidence["status_id"] > 0
                 and evidence["status_id"] < receipt["status_id"]
                 and isinstance(evidence["log_url"], str))
+    if kind == "stale_failure":
+        return (set(evidence) == {"kind", "status_created_at"}
+                and _utc_timestamp(evidence["status_created_at"]))
     if kind == "backend_cancelled":
         return evidence == {"kind": "backend_cancelled", "deployment_sha": receipt["deployment_sha"],
                             "backend_status": "deployment_cancelled",
@@ -423,6 +426,8 @@ def _terminal_receipt(repository: str, token: str, deployment: dict,
                 evidence = {"kind": "cancelled_before_runner", "run_id": run_id, "job_id": job_id,
                             "deployment_sha": sha, "backend_status": "deployment_cancelled",
                             "runner_id": 0, "step_count": 0, "job_conclusion": "cancelled"}
+        if evidence is None and pages._stale_failure(latest):
+            evidence = {"kind": "stale_failure", "status_created_at": latest["created_at"]}
     if evidence is None:
         return None
     receipt = {"deployment_id": deployment_id, "deployment_sha": sha, "status_id": sid,

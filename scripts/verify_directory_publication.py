@@ -36,7 +36,7 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
         parser.add_argument("--trusted-keys", type=Path, required=True)
     parser.add_argument("--now", required=True)
     parser.add_argument("--minimum-sequence", type=parse_public_sequence, default=1)
-    parser.add_argument("--allow-expired-ledger", action="store_true", help="publisher recovery only; never client eligibility")
+    parser.add_argument("--allow-expired-ledger", action="store_true", help="publisher recovery and site deployment; never client eligibility")
     args = parser.parse_args()
     try:
         minimum_sequence = require_public_sequence(args.minimum_sequence, "minimum sequence")
