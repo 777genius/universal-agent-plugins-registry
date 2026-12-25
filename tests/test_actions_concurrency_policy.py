@@ -36,9 +36,8 @@ class CurrentStateConcurrencyTests(unittest.TestCase):
             'queue': 'single',
             'cancel-in-progress': 'false',
         })
-        self.assertEqual(workflow['jobs']['record_pages_checkpoint']['needs'], 'compose')
         self.assertEqual(workflow['jobs']['record_production_marker']['needs'], 'compose')
-        for name in ('compose', 'record_pages_checkpoint', 'record_production_marker'):
+        for name in ('compose', 'record_production_marker'):
             with self.subTest(job=name):
                 self.assertEqual(workflow['jobs'][name]['concurrency']['cancel-in-progress'], 'false')
                 self.assertEqual(workflow['jobs'][name]['concurrency']['queue'], 'max')

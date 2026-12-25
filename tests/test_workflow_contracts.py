@@ -1889,7 +1889,7 @@ sys.modules['catalog_process_isolation']=module
         self.assertEqual(workflow["concurrency"]["group"], "${{ github.event_name == 'pull_request' && format('pages-pr-{0}', github.event.pull_request.number) || 'pages-production' }}")
         self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "true")
 
-    def test_pages_compositor_has_current_run_receipt_permissions_and_rechecks_after_lock(self) -> None:
+    def test_pages_compositor_rechecks_after_lock_and_always_advances_marker(self) -> None:
         page_workflow = load(PAGES_COMPOSITOR)
         composer = page_workflow["jobs"]["compose"]
         self.assertEqual(composer["permissions"]["actions"], "read")
@@ -1918,16 +1918,21 @@ sys.modules['catalog_process_isolation']=module
         self.assertIn("needs.compose.outputs.directory_commit != needs.compose.outputs.production_marker",
                       marker["if"])
         self.assertEqual(marker["environment"], "directory-publication")
-        self.assertEqual(marker["permissions"]["pages"], "read")
+        self.assertEqual(marker["permissions"], {"contents": "read"})
         self.assertEqual(marker["concurrency"]["group"], "directory-production-marker")
         self.assertEqual(marker["concurrency"]["queue"], "max")
         marker_commands = commands(marker)
-        self.assertLess(marker_commands.index("pages_compositor.py require-successful-deployment"),
-                        marker_commands.index("directory_publication_cas.py production-publish"))
+        self.assertIn("directory_publication_cas.py production-publish", marker_commands)
+        # A skipped step would leave the production tag behind on a green run.
+        self.assertFalse([step for step in marker["steps"] if "if" in step])
+        self.assertEqual(set(page_workflow["jobs"]), {"compose", "record_production_marker"})
+        workflow_text = PAGES_COMPOSITOR.read_text()
+        for removed in ("require-terminal-deployments", "require-successful-deployment",
+                        "pages_deployment_checkpoint", "steps.receipt"):
+            self.assertNotIn(removed, workflow_text)
         self.assertEqual(marker["outputs"]["status"],
-                         "${{ steps.marker.outputs.status || steps.receipt.outputs.status }}")
+                         "${{ steps.marker.outputs.status }}")
         publisher = next(step for step in marker["steps"] if step.get("id") == "publisher")
-        self.assertEqual(publisher["if"], "steps.receipt.outputs.status == 'current'")
         self.assertEqual(publisher["with"]["permission-contents"], "write")
         self.assertIn("DIRECTORY_PUBLISHER_APP_PRIVATE_KEY", yaml.safe_dump(marker))
 
@@ -2852,7 +2857,7 @@ console.log(JSON.stringify(files));
         self.assertIn("production-marker.json", marker_body)
         self.assertIn('--production-new "${EXPECTED_PRODUCTION_COMMIT}"', marker_body)
         self.assertEqual(marker["outputs"]["status"],
-                         "${{ steps.marker.outputs.status || steps.receipt.outputs.status }}")
+                         "${{ steps.marker.outputs.status }}")
 
     def test_intent_rehash_accepts_exact_two_file_readiness_artifact_only(self) -> None:
         intent = load(DIRECTORY_PUBLICATION)["jobs"]["promotion_intent"]

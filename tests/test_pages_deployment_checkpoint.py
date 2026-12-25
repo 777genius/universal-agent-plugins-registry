@@ -10,8 +10,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import directory_publication_cas as cas
@@ -360,23 +358,6 @@ class CheckpointTests(unittest.TestCase):
         git(self.repo, "push", "-q", "origin", f"{forged}:{checkpoint.CHECKPOINT_REF}")
         with self.assertRaisesRegex(cas.CasError, "ancestry"):
             self.read()
-
-    def test_workflow_uses_discovery_app_inside_serial_pages_checkpoint_job(self) -> None:
-        workflow = yaml.safe_load((ROOT / ".github/workflows/pages-production-compositor.yml").read_text())
-        compose = workflow["jobs"]["compose"]
-        writer = workflow["jobs"]["record_pages_checkpoint"]
-        self.assertEqual(writer["needs"], "compose")
-        self.assertEqual(writer["concurrency"], compose["concurrency"])
-        self.assertEqual(writer["environment"], "discovery-publication")
-        self.assertIn("github.event_name == 'schedule'", writer["if"])
-        self.assertIn("github.event_name == 'workflow_dispatch'", writer["if"])
-        body = yaml.safe_dump(writer)
-        self.assertIn("DISCOVERY_PUBLISHER_APP_PRIVATE_KEY", body)
-        self.assertNotIn("DIRECTORY_PUBLISHER_APP_PRIVATE_KEY", body)
-        self.assertIn("pages_deployment_checkpoint.py advance", " ".join(
-            step.get("run", "").replace("\\\n", " ") for step in writer["steps"]))
-        self.assertIn("--checkpoint-repo pages-checkpoint", " ".join(
-            step.get("run", "").replace("\\\n", " ") for step in compose["steps"]))
 
 
 if __name__ == "__main__":
