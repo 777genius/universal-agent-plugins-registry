@@ -1125,10 +1125,6 @@ class WorkflowContractTests(unittest.TestCase):
         incomplete = workflow["jobs"]["incomplete-scan"]
         self.assertIn("needs.scan.outputs.complete != 'true'", incomplete["if"])
         self.assertIn("exit 1", commands(incomplete))
-        deploy = workflow["jobs"]["deploy"]
-        self.assertEqual(deploy["uses"], "./.github/workflows/pages-production-compositor.yml")
-        self.assertEqual(deploy["needs"], "sign-and-publish")
-        self.assertIn("--minimum-sequence", commands(workflow["jobs"]["observe"]))
         composer = load(PAGES_COMPOSITOR)["jobs"]["compose"]
         self.assertEqual(load(PAGES_COMPOSITOR)["on"]["schedule"], [{"cron": "29 */6 * * *"}])
         self.assertEqual(composer["concurrency"]["group"], "registry-production-pages")
@@ -1143,8 +1139,7 @@ class WorkflowContractTests(unittest.TestCase):
         marker = json.loads((ROOT / "registry/publication/production-marker.json").read_text())
         self.assertRegex(marker["bootstrap_materialized_commit"], r"^[0-9a-f]{40}$")
         self.assertEqual(marker["bootstrap_sequence"], 13)
-        self.assertIn("observe_discovery_index.py", commands(workflow["jobs"]["observe"]))
-        for job_name in ("scan", "sign-and-publish", "observe"):
+        for job_name in ("scan", "sign-and-publish"):
             with self.subTest(job=job_name):
                 body = commands(workflow["jobs"][job_name])
                 self.assertIn("cryptography==46.0.3", pinned_requirements(body))
@@ -1263,16 +1258,37 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("--feed security --dependency-feed discovery", commands(signer))
         self.assertEqual(signer["outputs"]["ledger_commit"], "${{ steps.publish.outputs.ledger_commit }}")
         self.assertIn("permission-contents: write", signer_body)
-        deploy = workflow["jobs"]["deploy"]
-        self.assertEqual(deploy["uses"], "./.github/workflows/pages-production-compositor.yml")
-        self.assertEqual(deploy["needs"], "sign-and-publish")
         deploy_body = commands(load(PAGES_COMPOSITOR)["jobs"]["compose"])
         self.assertIn("pages_compositor.py plan", deploy_body)
         self.assertIn("verify_discovery_index.py", deploy_body)
         self.assertIn("verify_security_index.py", deploy_body)
         self.assertIn("--source ledger/discovery --target production-pages-tree/discovery", deploy_body)
         self.assertIn("--source ledger/security --target production-pages-tree/security", deploy_body)
-        self.assertIn("observe_security_index.py", commands(workflow["jobs"]["observe"]))
+
+    def test_successful_feed_runs_are_deployed_and_verified_by_the_compositor(self) -> None:
+        workflow = load(PAGES_COMPOSITOR)
+        feeds = [load(DISCOVERY_INDEX), load(SECURITY_INDEX)]
+        # A renamed feed workflow would silently stop its deployments.
+        self.assertEqual(workflow["on"]["workflow_run"], {
+            "workflows": [feed["name"] for feed in feeds], "types": ["completed"], "branches": ["main"],
+        })
+        for feed in feeds:
+            self.assertNotIn("actions/deploy-pages@", yaml.safe_dump(feed))
+            self.assertNotIn("pages-production-compositor.yml", yaml.safe_dump(feed))
+        compose, verify = workflow["jobs"]["compose"], workflow["jobs"]["verify_live"]
+        self.assertEqual(compose["if"], "github.event_name != 'workflow_run' || "
+                                        "github.event.workflow_run.conclusion == 'success'")
+        self.assertEqual(verify["needs"], "compose")
+        self.assertEqual(verify["if"], f"github.workflow == '{workflow['name']}'")
+        self.assertNotIn("secrets.", yaml.safe_dump(verify))
+        step = next(step for step in verify["steps"] if "observe_$1_index.py" in step.get("run", ""))
+        for name in ("discovery", "security"):
+            self.assertEqual(step["env"][f"{name.upper()}_SEQUENCE"],
+                             "${{ needs.compose.outputs." + name + "_sequence }}")
+            self.assertEqual(compose["outputs"][f"{name}_sequence"],
+                             "${{ steps.feeds.outputs." + name + "_sequence }}")
+            self.assertTrue((ROOT / f"scripts/observe_{name}_index.py").is_file())
+        self.assertIn('--minimum-sequence "$2"', step["run"])
 
     def test_pages_concurrency_isolates_prs_from_production(self) -> None:
         workflow = load(PAGES)
@@ -1284,11 +1300,10 @@ class WorkflowContractTests(unittest.TestCase):
         composer = page_workflow["jobs"]["compose"]
         self.assertEqual(composer["permissions"]["actions"], "read")
         self.assertEqual(composer["concurrency"]["queue"], "max")
-        for path in (DIRECTORY_PUBLICATION, DISCOVERY_INDEX, SECURITY_INDEX):
-            caller = load(path)["jobs"]["deploy"]
-            self.assertEqual(caller["permissions"]["actions"], "read")
-            self.assertEqual(caller["uses"], "./.github/workflows/pages-production-compositor.yml")
-            self.assertEqual(caller["secrets"], "inherit")
+        caller = load(DIRECTORY_PUBLICATION)["jobs"]["deploy"]
+        self.assertEqual(caller["permissions"]["actions"], "read")
+        self.assertEqual(caller["uses"], "./.github/workflows/pages-production-compositor.yml")
+        self.assertEqual(caller["secrets"], "inherit")
         steps = composer["steps"]
         def position(fragment: str) -> int:
             return next(index for index, step in enumerate(steps) if fragment in step.get("run", ""))
@@ -1315,7 +1330,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("directory_publication_cas.py production-publish", marker_commands)
         # A skipped step would leave the production tag behind on a green run.
         self.assertFalse([step for step in marker["steps"] if "if" in step])
-        self.assertEqual(set(page_workflow["jobs"]), {"compose", "record_production_marker"})
+        self.assertEqual(set(page_workflow["jobs"]), {"compose", "record_production_marker", "verify_live"})
         workflow_text = PAGES_COMPOSITOR.read_text()
         for removed in ("require-terminal-deployments", "require-successful-deployment",
                         "pages_deployment_checkpoint", "steps.receipt"):
