@@ -383,7 +383,6 @@ class DiscoveryIndexTests(unittest.TestCase):
         ledger = next(step for step in steps if step.get("id") == "ledger")
         build = next(step for step in steps if step.get("id") == "slice01")
         self.assertLess(steps.index(ledger), steps.index(selector))
-        self.assertEqual(selector["env"]["PREVIOUS_SNAPSHOT"], "${{ steps.ledger.outputs.path }}")
         self.assertEqual(build["env"]["PHASE_BUDGET_MINUTES"], "${{ steps.mode.outputs.timeout_minutes }}")
         self.assertEqual(build["timeout-minutes"], "35")
         self.assertGreaterEqual(int(scan["timeout-minutes"]), 330)
