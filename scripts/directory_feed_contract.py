@@ -30,10 +30,6 @@ class DirectoryFeedContract:
         return self.sequence_ref_prefix.removesuffix("sequence-") + "production"
 
     @property
-    def approval_ref(self) -> str:
-        return self.sequence_ref_prefix.removesuffix("sequence-") + "launch-approved"
-
-    @property
     def intent_ref_prefix(self) -> str:
         return self.sequence_ref_prefix.removesuffix("sequence-") + "promotion-intent-"
 

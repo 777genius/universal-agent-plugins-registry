@@ -18,7 +18,6 @@ import directory_publication_cas as cas
 
 GIT = "/usr/bin/git"
 TAG_ONE = "refs/tags/directory-publication-schema-1-sequence-00000000000000000001"
-APPROVAL_TAG = "refs/tags/directory-publication-schema-1-launch-approved"
 PRODUCTION_TAG = "refs/tags/directory-publication-schema-1-production"
 
 
@@ -619,24 +618,7 @@ class BarePublicationCasTests(unittest.TestCase):
             )
         self.assertEqual(self.state(tag), cas.RefState(self.source, second, None))
 
-    def test_evidence_transition_atomically_moves_two_refs_and_tags_gated_ledger(self) -> None:
-        main_new = self.commit_object(self.source, "mechanical evidence pointers")
-        ledger_new = self.commit_object(self.source, "permanent evidence")
-        result = cas.evidence_transition(
-            self.publisher, "origin", main_old=self.source, main_new=main_new,
-            ledger_old=self.source, ledger_new=ledger_new,
-            approval_target=self.source, approval_tag=APPROVAL_TAG,
-        )
-        self.assertEqual(result, "published")
-        self.assertEqual(
-            cas.read_ref_state(
-                self.publisher, "origin", "refs/heads/main",
-                "refs/heads/directory-publication-ledger", APPROVAL_TAG,
-            ),
-            cas.RefState(main_new, ledger_new, self.source),
-        )
-
-    def test_staged_lineage_preserves_discovery_and_security_appends_and_approves_materialization(self) -> None:
+    def test_staged_lineage_preserves_discovery_and_security_appends(self) -> None:
         marker, signed = self.objects()
         self.publish(marker, signed)
         materialized = self.commit_object(
@@ -647,27 +629,6 @@ class BarePublicationCasTests(unittest.TestCase):
         self.assertEqual(
             cas.validate_staged_lineage(self.publisher, security, signed),
             materialized,
-        )
-        git(
-            self.publisher, "push", "-q", "origin",
-            f"{security}:refs/heads/directory-publication-ledger",
-        )
-        main_new = self.commit_object(marker, "mechanical evidence pointers")
-        ledger_new = self.commit_object(security, "permanent evidence")
-        self.assertEqual(
-            cas.evidence_transition(
-                self.publisher, "origin", main_old=marker, main_new=main_new,
-                ledger_old=security, ledger_new=ledger_new,
-                approval_target=materialized, approval_tag=APPROVAL_TAG,
-            ),
-            "published",
-        )
-        self.assertEqual(
-            cas.read_ref_state(
-                self.publisher, "origin", "refs/heads/main",
-                "refs/heads/directory-publication-ledger", APPROVAL_TAG,
-            ),
-            cas.RefState(main_new, ledger_new, materialized),
         )
 
     def test_staged_lineage_rejects_non_feed_append(self) -> None:
@@ -718,51 +679,6 @@ class BarePublicationCasTests(unittest.TestCase):
         security = git(self.publisher, "rev-parse", "HEAD")
         with self.assertRaisesRegex(cas.CasError, "non-regular publication file"):
             cas.validate_staged_lineage(self.publisher, security, signed)
-
-    def test_evidence_transition_resolves_lost_response_by_exact_three_ref_readback(self) -> None:
-        main_new = self.commit_object(self.source, "mechanical evidence pointers")
-        ledger_new = self.commit_object(self.source, "permanent evidence")
-        pushes = []
-
-        def lose_response(arguments):
-            pushes.append(arguments)
-            git(self.publisher, *arguments)
-            return False
-
-        self.assertEqual(cas.evidence_transition(
-            self.publisher, "origin", main_old=self.source, main_new=main_new,
-            ledger_old=self.source, ledger_new=ledger_new,
-            approval_target=self.source, approval_tag=APPROVAL_TAG,
-            push_runner=lose_response,
-        ), "published")
-        self.assertEqual(len(pushes), 1)
-        self.assertEqual(pushes[0][:3], ["-c", "core.hooksPath=/dev/null", "push"])
-        self.assertEqual(cas.evidence_transition(
-            self.publisher, "origin", main_old=self.source, main_new=main_new,
-            ledger_old=self.source, ledger_new=ledger_new,
-            approval_target=self.source, approval_tag=APPROVAL_TAG,
-        ), "committed")
-
-    def test_evidence_transition_conflict_never_partially_moves_other_refs(self) -> None:
-        main_new = self.commit_object(self.source, "mechanical evidence pointers")
-        ledger_new = self.commit_object(self.source, "permanent evidence")
-        competing = self.commit_object(self.source, "competing main")
-        git(self.publisher, "push", "-q", "origin", f"{competing}:refs/heads/main")
-        before = cas.read_ref_state(
-            self.publisher, "origin", "refs/heads/main",
-            "refs/heads/directory-publication-ledger", APPROVAL_TAG,
-        )
-        with self.assertRaisesRegex(cas.CasError, "conflict"):
-            cas.evidence_transition(
-                self.publisher, "origin", main_old=self.source, main_new=main_new,
-                ledger_old=self.source, ledger_new=ledger_new,
-                approval_target=self.source, approval_tag=APPROVAL_TAG,
-            )
-        after = cas.read_ref_state(
-            self.publisher, "origin", "refs/heads/main",
-            "refs/heads/directory-publication-ledger", APPROVAL_TAG,
-        )
-        self.assertEqual(after, before)
 
     def test_production_transition_creates_advances_and_reuses_exact_marker(self) -> None:
         first = self.commit_object(self.source, "first production tree")
@@ -830,12 +746,9 @@ class BarePublicationCasTests(unittest.TestCase):
         hook = self.publisher / ".git" / "hooks" / "pre-push"
         hook.write_text(f"#!/bin/sh\ntouch '{sentinel}'\nexit 1\n")
         hook.chmod(0o755)
-        main_new = self.commit_object(self.source, "mechanical evidence pointers")
-        ledger_new = self.commit_object(self.source, "permanent evidence")
-        self.assertEqual(cas.evidence_transition(
-            self.publisher, "origin", main_old=self.source, main_new=main_new,
-            ledger_old=self.source, ledger_new=ledger_new,
-            approval_target=self.source, approval_tag=APPROVAL_TAG,
+        self.assertEqual(cas.production_transition(
+            self.publisher, "origin", production_new=self.commit_object(self.source, "production tree"),
+            production_tag=PRODUCTION_TAG,
         ), "published")
         self.assertFalse(sentinel.exists())
 

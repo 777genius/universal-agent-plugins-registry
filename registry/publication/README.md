@@ -88,8 +88,7 @@ then rechecks the refs again. The private receipt derives the modern ledger
 commit, legacy ledger commit and composition tree from that verified plan.
 This proves exact publication readback; it does not attest client runtime.
 
-The modern `evidence-publish` legacy bootstrap operation is intentionally
-refused. Modern evidence belongs in the reviewed source of a subsequent signed
+Modern evidence belongs in the reviewed source of a subsequent signed
 publication, rather than as an unrelated append to its isolated ledger.
 Protected App/ref/environment provisioning, actual public trust and origin,
 the existing serialized production workflow and external Pages success receipt
@@ -330,9 +329,9 @@ If a fix will not land in time, make `main` match the published content again:
 ### Checks that no longer gate publication
 
 The client matrix, the eleven source-policy cases and the account-runtime
-ceremony are not part of publication. `catalog-publication-readiness.yml` has no
-caller. No promotion intents are created after sequence 51 and no launch-approval
-tag exists; the compositor still validates the existing intents. A package that
+ceremony are not part of publication; the matrix and its workflow are removed.
+No promotion intents are created after sequence 51 and no launch-approval tag
+exists; the compositor still validates the existing intents. A package that
 breaks one client can therefore be published if pull-request validation and the
 released-CLI gate accept it. Missing account results remain untested and must not
 update the hero matrix.
@@ -347,136 +346,36 @@ selects the already deployed sequence-13 materialized child as a one-time
 bootstrap and binds it to the sequence-13 tag. A Pages-only job lock with a
 bounded queue rereads all refs after acquisition, selects the highest eligible
 protected intent by sequence, and overlays the latest authenticated Discovery
-and Security feeds. It rechecks signatures, expiry, policy, ref identity, and
-all prior external Pages deployment terminal receipts immediately before
-dispatch. One nonterminal deployment from its exact current Actions job/attempt
-is expected; any other or ambiguous one stops deployment. A failed environment
-receipt alone does not prove that the Pages backend stopped: pre-dispatch
-skipped and action-success steps are safe, but a started failed/cancelled
-deploy action requires separate backend evidence before another deploy.
-An inactive historical receipt is safe only with an earlier success status
-for that same deployment. A cancelled caller
-after append is repaired by the six-hour compositor schedule or manual dispatch.
-The schedule may redeploy unchanged bytes (at most four scheduled attempts per
-day). The checked-in `pages-deployment-frontier.json` records the one
-owner-audited cutover baseline, including its exact successful environment
-status and the canceled pre-cutover backend receipt. Before the durable
-checkpoint branch is initialized, GitHub must still return that exact success
-status. After initialization, only statuses newer than the authenticated
-checkpoint frontier are scanned, with a 10,000-deployment bound. If the
-baseline status becomes unavailable before initialization, deployment fails
-closed. After Pages succeeds, a separate protected job checks that exact
-run/attempt's successful Pages deployment receipt and advances the production
-marker monotonically; a late older marker job reports superseded rather than
-rolling it back. A Directory publication has already moved the marker in its own
-push, so this job then has nothing to do and is skipped. Marker jobs do not hold
-the Pages lock and use a separate bounded FIFO queue, so a waiting one never
-blocks a deployment or feed signing. Staged ledger
-`HEAD` is never treated as production by itself.
+and Security feeds. It rechecks signatures, policy and ref identity
+immediately before dispatch. Earlier Pages deployments are not examined: every
+run deploys the current ledger state, so the next run repairs a late or failed
+one. A deployment missed after an append is repaired by the six-hour compositor
+schedule or manual dispatch. The schedule may redeploy unchanged bytes (at most
+four scheduled attempts per day).
 
-### Durable Pages deployment checkpoint
+After Pages succeeds, a separate protected job advances the production marker
+monotonically; a late older marker job reports superseded rather than rolling
+it back. A Directory publication has already moved the marker in its own push,
+so this job then has nothing to do and is skipped. Marker jobs do not hold the
+Pages lock and use a separate bounded FIFO queue, so a waiting one never blocks
+a deployment or feed signing. A signed but unmaterialized ledger commit is
+never treated as production.
 
-Before enabling the checkpoint writer, add two active repository branch rulesets
-targeting only `refs/heads/pages-publication-checkpoints`:
+The compositor does not reject a snapshot for its age; released clients do. If
+Pages is stale or lost, dispatch the compositor. A Directory rollback is a newly reviewed, higher-sequence snapshot. Never rewrite,
+delete, or re-serve an older historical artifact.
 
-1. `Pages checkpoint publisher updates` restricts **creation** and **update**;
-   only the installed Discovery publisher App (Integration actor `4684827`) has
-   an always-allowed bypass.
-2. `Pages checkpoint immutable history` blocks **deletion** and
-   **non-fast-forward** updates and requires linear history, with no bypass
-   actors. This includes the publisher App.
+The protected branch `pages-publication-checkpoints` and its rulesets belonged
+to a removed deployment-receipt check. Nothing reads or writes them.
 
-Verify both bypass lists and the absence of a preexisting checkpoint branch
-with an administration-capable `gh` session at cutover.
-The read-only runtime API may omit bypass actors, so the workflow checks every
-visible rule but cannot prove a hidden list. The same App's
-`DISCOVERY_PUBLISHER_APP_ID` and `DISCOVERY_PUBLISHER_APP_PRIVATE_KEY` are read
-from the `discovery-publication` environment; no Directory approval or signing
-credential is used. The branch is separate from the Directory ledger and
-production marker. Never create or reset it manually.
+### Pages compositor rollback
 
-The first writer run verifies the checked-in baseline's exact deployment and
-success status while GitHub still returns them, then creates an orphan root
-commit containing only canonical `checkpoint.json`. Every later commit has
-one parent and records its previous commit, baseline manifest SHA-256, observed
-deployment listing, highest closed deployment, exact terminal evidence for
-the newly closed prefix, and any reclosed older deployments. The workflow authenticates the active rulesets and
-the entire fast-forward chain before trusting its head. Its old receipts stay
-in protected Git history when Actions job/status retention expires; runtime
-then skips only deployments at or below the authenticated frontier. A changed,
-malformed, or untrusted branch fails closed. If the branch is absent, the
-checked-in baseline still requires live status evidence; it cannot be silently
-treated as a durable checkpoint.
-
-The writer runs after each successful Pages compose with the Pages concurrency
-group, using the `discovery-publication` environment because a GitHub job has
-only one environment. The six-hour schedule and manual dispatch also run it
-after a failed compose, allowing catch-up when a completed deployment was left
-without a checkpoint. It scans up to 10,000 deployment records in descending
-ID order until it reaches the exact prior frontier, then advances oldest-first only
-through exact success, prior success behind an inactive status, a completed
-skipped/successful deploy action, or a uniquely bound backend cancellation.
-An environment job cancelled before runner assignment may also close when its
-exact completed job has no assigned runner or steps, its source SHA matches the
-deployment, and the Pages backend independently reports cancellation. The
-checkpoint retains the job identity and these facts as terminal evidence.
-An in-flight or ambiguous deployment stops the prefix; a failed/inactive
-environment status alone never closes it. A compare-and-swap Git push, exact
-readback after an uncertain response, and bounded retry resolve competing
-writers without resetting history. Failure to find the old frontier or to
-authenticate any historical checkpoint is a deployment stop, not a reason to
-skip unknown records. Operator recovery is to restore API proof or resolve the
-specific external deployment before retrying the scheduled/manual workflow.
-
-Each archived receipt also pins the deployment's `updated_at`. Before any new
-deploy or marker advance, the workflow compares every archived deployment in
-the bounded listing with that value. A late status or new run on an old ID
-blocks until the checkpoint writer obtains exact terminal proof and appends a
-`reclosed_delta`. An inactive status with its prior success can be reclosed;
-a fresh in-progress backend cannot. This check reads deployment metadata, not
-expired historical statuses. If metadata or the old deployment disappears,
-the boundary fails closed.
-
-The writer waits up to five seconds for the latest status timestamp second
-to close, then rereads the exact deployment and latest status before its CAS
-push. It validates the candidate with the same full ancestry checker used by
-readers before publishing an immutable root or append. During the first day
-after each archived receipt, preflight also compares its latest status ID,
-state, and job URL to catch a same-second status collision. An exact current
-Pages run/job may pass the archived freshness check while its own deployment
-is still in progress, including if GitHub reuses an old environment deployment
-ID. Other runs remain blocked; the writer must reclose that ID after success.
-
-The compositor refuses expired Directory or feed snapshots even when their
-immutable provenance is valid. If Pages is stale or lost, dispatch the
-compositor after external deployment status becomes terminal. A Directory
-rollback is a newly reviewed, higher-sequence snapshot. Never rewrite, delete,
-or re-serve an older historical artifact.
-
-### Pages compositor cutover and rollback
-
-Before merging a workflow change from the older shared-lock deployers, use
-`gh run list` and `gh run view` for the Directory, Discovery, and Security
-workflows. Drain every old YAML Pages job, including queued and waiting runs;
-cancel only an explicitly identified unsigned old run after checking its job
-state. An old queued run retains the old YAML and can otherwise deploy stale
-bytes after the new compositor starts. Do not merge while any old Pages deploy
-or external `github-pages` deployment is nonterminal.
-
-The repository owner then installs the paired promotion-intent tag rulesets
-specified above and reads both back with administration-capable `gh api` to
-verify actor `4684827` is the sole creation bypass and update/deletion have
-none. Do not create an intent while the namespace is unprotected. Verify the
-new workflow and exact-head CI, then use an approved Directory canary and a
-feed append to prove latest recomposition, marker advancement, and production
-observations. The compositor itself rechecks the readable policy at runtime.
-
-For rollback, first stop new callers and drain or safely cancel exact active
-Pages jobs; wait for all external Pages deployment statuses to become terminal.
 Revert the workflow code through a reviewed change, preserving the signed
 ledger, immutable intent tags, production marker, and rulesets. Never delete
 or move those refs to undo a release. Resume from the latest authenticated
 state with a higher Directory sequence when needed.
+
+### Key rotation
 
 Key rotation has one concrete overlap/retirement gate:
 

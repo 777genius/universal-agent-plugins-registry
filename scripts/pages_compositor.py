@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -13,7 +12,6 @@ import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -21,12 +19,12 @@ if __package__:
     from . import directory_publication_cas as cas
     from .directory_deployment_contract import ROOT, load_modern_deployment_contract
     from .directory_feed_contract import DirectoryFeedContract, LEGACY_FEED, MODERN_FEED, fixed_feed
-    from .directory_publication import PublicationError, parse_timestamp
+    from .directory_publication import PublicationError
 else:
     import directory_publication_cas as cas
     from directory_deployment_contract import ROOT, load_modern_deployment_contract
     from directory_feed_contract import DirectoryFeedContract, LEGACY_FEED, MODERN_FEED, fixed_feed
-    from directory_publication import PublicationError, parse_timestamp
+    from directory_publication import PublicationError
 
 CasError, PROMOTION_INTENT_PREFIX = cas.CasError, cas.PROMOTION_INTENT_PREFIX
 _git, _require_sha = cas._git, cas._require_sha
@@ -38,9 +36,6 @@ validate_signed_directory_append = cas.validate_signed_directory_append
 
 LEDGER_REF = "refs/heads/directory-publication-ledger"
 PRODUCTION_REF = "refs/tags/directory-publication-schema-1-production"
-TERMINAL_DEPLOYMENT_STATES = {"success", "failure", "error", "inactive"}
-STALE_FAILURE_AGE = timedelta(days=1)
-COMPOSITOR_JOB_NAME = "Serialize, authenticate, and deploy the latest approved composition"
 INTENT_CREATION_RULESET = "Directory promotion intent publisher creation"
 INTENT_IMMUTABLE_RULESET = "Directory promotion intent immutable"
 DIRECTORY_PUBLISHER_APP_ID = 4684827
@@ -343,350 +338,6 @@ def _gh_json(path: str, token: str) -> object:
     return json.loads(result.stdout)
 
 
-def _current_compositor_job_id(
-    repository: str, token: str, run_id: int, run_attempt: int,
-    fetch: Callable[[str, str], object],
-) -> int:
-    payload = fetch(
-        f"repos/{repository}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100", token,
-    )
-    if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
-        raise CasError("current Pages job receipt is invalid")
-    jobs = payload["jobs"]
-    if payload.get("total_count") != len(jobs) or len(jobs) > 100:
-        raise CasError("current Pages job receipt is incomplete")
-    ids = {
-        job["id"] for job in jobs
-        if isinstance(job, dict) and isinstance(job.get("id"), int)
-        and job.get("run_attempt") == run_attempt
-        and isinstance(job.get("name"), str)
-        and (job["name"] == COMPOSITOR_JOB_NAME
-             or job["name"].endswith(" / " + COMPOSITOR_JOB_NAME))
-    }
-    if len(ids) != 1:
-        raise CasError("current Pages compositor job identity is ambiguous")
-    return ids.pop()
-
-
-def _status_job_id(repository: str, status: dict, run_id: int) -> int | None:
-    identity = _status_run_job_ids(repository, status)
-    return identity[1] if identity is not None and identity[0] == run_id else None
-
-
-def _status_run_job_ids(repository: str, status: dict) -> tuple[int, int] | None:
-    log_url = status.get("log_url")
-    match = re.fullmatch(
-        rf"https://github\.com/{re.escape(repository)}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)",
-        log_url or "",
-    ) if isinstance(log_url, str) else None
-    return (int(match.group(1)), int(match.group(2))) if match is not None else None
-
-
-def _stale_failure(status: dict) -> bool:
-    """A failure or error that has stood for over a day cannot still be in flight."""
-    created = status.get("created_at")
-    if status.get("state") not in {"failure", "error"} or not isinstance(created, str):
-        return False
-    age = datetime.now(timezone.utc) - parse_timestamp(created, "Pages status created_at")
-    return age > STALE_FAILURE_AGE
-
-
-def _failed_environment_has_no_uncertain_backend(
-    repository: str, token: str, status: dict, fetch: Callable[[str, str], object],
-) -> bool:
-    """A recent failed environment is safe only before dispatch or after action success."""
-    if _stale_failure(status):
-        return True
-    identity = _status_run_job_ids(repository, status)
-    if identity is None:
-        return False
-    run_id, job_id = identity
-    job = fetch(f"repos/{repository}/actions/jobs/{job_id}", token)
-    if not isinstance(job, dict) or job.get("id") != job_id or job.get("run_id") != run_id:
-        return False
-    steps = job.get("steps")
-    if not isinstance(steps, list):
-        return False
-    deploy_names = {"Deploy exact ledger tree", "Deploy only the freshly rechecked composition"}
-    deployed = [step for step in steps if isinstance(step, dict) and step.get("name") in deploy_names]
-    if len(deployed) != 1:
-        return False
-    step = deployed[0]
-    if step.get("status") != "completed":
-        return False
-    if step.get("conclusion") == "success":
-        return True
-    # GitHub may stamp started_at even on skipped steps. The completed
-    # conclusion, not that administrative timestamp, proves no action ran.
-    return step.get("conclusion") == "skipped"
-
-
-def _cancelled_before_runner(job: object, run_id: int, job_id: int, sha: str) -> bool:
-    """Recognize a cancelled Pages job that GitHub never assigned to a runner."""
-    return (isinstance(job, dict) and job.get("id") == job_id and job.get("run_id") == run_id
-            and job.get("name") == COMPOSITOR_JOB_NAME and job.get("head_sha") == sha
-            and job.get("status") == "completed" and job.get("conclusion") == "cancelled"
-            and type(job.get("runner_id")) is int and job["runner_id"] == 0
-            and job.get("runner_name") == "" and job.get("steps") == [])
-
-
-def _cancelled_unstarted_pages_job(
-    repository: str, token: str, deployment: dict, status: dict,
-    fetch: Callable[[str, str], object],
-) -> tuple[int, int] | None:
-    """Require both a never-assigned job and a cancelled Pages backend."""
-    sha = deployment.get("sha")
-    identity = _status_run_job_ids(repository, status)
-    if (status.get("state") != "error" or identity is None or not isinstance(sha, str)
-            or re.fullmatch(r"[0-9a-f]{40}", sha) is None):
-        return None
-    run_id, job_id = identity
-    job = fetch(f"repos/{repository}/actions/jobs/{job_id}", token)
-    if not _cancelled_before_runner(job, run_id, job_id, sha):
-        return None
-    backend = fetch(f"repos/{repository}/pages/deployments/{sha}", token)
-    return identity if isinstance(backend, dict) and backend.get("status") == "deployment_cancelled" else None
-
-
-def _inactive_has_prior_success(
-    repository: str, token: str, deployment_id: int, latest: dict,
-    fetch: Callable[[str, str], object],
-) -> bool:
-    """GitHub may inactivate a completed Pages deployment after replacement."""
-    latest_id = latest.get("id")
-    if not isinstance(latest_id, int) or latest_id < 1:
-        return False
-    for page in range(1, 11):
-        statuses = fetch(
-            f"repos/{repository}/deployments/{deployment_id}/statuses?per_page=100&page={page}", token,
-        )
-        if not isinstance(statuses, list) or not statuses:
-            return False
-        if page == 1 and (not isinstance(statuses[0], dict) or statuses[0].get("id") != latest_id):
-            return False
-        for status in statuses:
-            if not isinstance(status, dict) or not isinstance(status.get("id"), int):
-                return False
-            if status["id"] < latest_id and status.get("state") == "success":
-                return True
-        if len(statuses) < 100:
-            return False
-    return False
-
-
-def _backend_cancelled_for_unique_sha(
-    repository: str, token: str, deployment: dict,
-    fetch: Callable[[str, str], object],
-) -> bool:
-    """Bind a Pages backend cancellation to one exact environment deployment."""
-    deployment_id, sha = deployment.get("id"), deployment.get("sha")
-    if not isinstance(deployment_id, int) or not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
-        return False
-    matches = fetch(
-        f"repos/{repository}/deployments?sha={sha}&environment=github-pages&per_page=100", token,
-    )
-    if (not isinstance(matches, list) or len(matches) != 1 or not isinstance(matches[0], dict)
-            or matches[0].get("id") != deployment_id or matches[0].get("sha") != sha
-            or matches[0].get("environment") != "github-pages"):
-        return False
-    backend = fetch(f"repos/{repository}/pages/deployments/{sha}", token)
-    return isinstance(backend, dict) and backend.get("status") == "deployment_cancelled"
-
-
-def _verified_deployment_frontier(
-    repository: str, token: str, path: Path | None,
-    fetch: Callable[[str, str], object], checkpoint_repo: Path | None = None,
-    current_job: Callable[[], tuple[int, int]] | None = None,
-    allowed_current_states: frozenset[str] = frozenset(),
-) -> tuple[int | None, int | None]:
-    if path is None:
-        return None, None
-    if checkpoint_repo is not None:
-        from pages_deployment_checkpoint import read_checkpoint, require_archived_freshness
-        head, frontier_id, archived = read_checkpoint(checkpoint_repo, "origin", path, repository,
-                                                      token=token, fetch=fetch)
-        if head is not None:
-            current_deployment = require_archived_freshness(
-                repository, token, archived, fetch, current_job=current_job,
-                allowed_current_states=allowed_current_states,
-            )
-            return frontier_id, current_deployment
-    receipt = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(receipt, dict) or receipt.get("schema_version") != 1
-            or receipt.get("repository") != repository or receipt.get("environment") != "github-pages"):
-        raise CasError("Pages deployment frontier contract is invalid")
-    deployment_id = receipt.get("deployment_id")
-    sha = receipt.get("deployment_sha")
-    status_id = receipt.get("success_status_id")
-    log_url = receipt.get("success_log_url")
-    if (not isinstance(deployment_id, int) or deployment_id < 1
-            or not isinstance(status_id, int) or status_id < 1
-            or not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None
-            or not isinstance(log_url, str)
-            or _status_run_job_ids(repository, {"log_url": log_url}) is None):
-        raise CasError("Pages deployment frontier identity is invalid")
-    deployment = fetch(f"repos/{repository}/deployments/{deployment_id}", token)
-    status = fetch(f"repos/{repository}/deployments/{deployment_id}/statuses/{status_id}", token)
-    if (not isinstance(deployment, dict) or deployment.get("id") != deployment_id
-            or deployment.get("sha") != sha or deployment.get("environment") != "github-pages"
-            or not isinstance(status, dict) or status.get("id") != status_id
-            or status.get("state") != "success" or status.get("log_url") != log_url):
-        raise CasError("Pages deployment frontier no longer has exact success evidence")
-    return deployment_id, None
-
-
-def require_terminal_previous_deployments(
-    repository: str, token: str, *, run_id: int | None = None,
-    run_attempt: int | None = None, frontier: Path | None = None,
-    checkpoint_repo: Path | None = None,
-    fetch: Callable[[str, str], object] = _gh_json,
-) -> None:
-    """A cancelled runner can leave an external Pages deployment in flight."""
-    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None:
-        raise CasError("GitHub repository identity is invalid")
-    if not token:
-        raise CasError("GitHub API token is missing")
-    if (run_id is None) != (run_attempt is None) or (run_id is not None and (run_id < 1 or run_attempt < 1)):
-        raise CasError("current Pages run identity is incomplete")
-    self_deployment: int | None = None
-    current_job_id: int | None = None
-
-    def job_in_current_attempt() -> int:
-        nonlocal current_job_id
-        if current_job_id is None:
-            current_job_id = _current_compositor_job_id(repository, token, run_id, run_attempt, fetch)
-        return current_job_id
-
-    frontier_id, archived_self = _verified_deployment_frontier(
-        repository, token, frontier, fetch, checkpoint_repo,
-        current_job=(lambda: (run_id, job_in_current_attempt())) if run_id is not None else None,
-        allowed_current_states=frozenset({"queued", "waiting", "pending", "in_progress"}),
-    )
-
-    for page in range(1, 101):
-        deployments = fetch(
-            f"repos/{repository}/deployments?environment=github-pages&per_page=100&page={page}", token,
-        )
-        if not isinstance(deployments, list):
-            raise CasError("GitHub deployments response is invalid")
-        ids: list[int] = []
-        for deployment in deployments:
-            if not isinstance(deployment, dict) or deployment.get("environment") != "github-pages":
-                raise CasError("GitHub returned an unexpected Pages deployment")
-            deployment_id = deployment.get("id")
-            if not isinstance(deployment_id, int) or deployment_id < 1:
-                raise CasError("GitHub Pages deployment ID is invalid")
-            if frontier_id is None or deployment_id > frontier_id or deployment_id == archived_self:
-                ids.append(deployment_id)
-
-        def latest_status(deployment_id: int) -> object:
-            return fetch(f"repos/{repository}/deployments/{deployment_id}/statuses?per_page=1", token)
-
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            status_results = list(pool.map(latest_status, ids))
-        by_id = {item["id"]: item for item in deployments}
-        for deployment_id, statuses in zip(ids, status_results, strict=True):
-            if not isinstance(statuses, list) or len(statuses) != 1 or not isinstance(statuses[0], dict):
-                raise CasError(f"Pages deployment {deployment_id} has no terminal receipt")
-            state = statuses[0].get("state")
-            if state == "inactive":
-                if not _inactive_has_prior_success(repository, token, deployment_id, statuses[0], fetch):
-                    raise CasError(f"Pages deployment {deployment_id} has uncertain external backend state")
-            elif state in {"failure", "error"}:
-                if (not _failed_environment_has_no_uncertain_backend(repository, token, statuses[0], fetch)
-                        and not _backend_cancelled_for_unique_sha(repository, token, by_id[deployment_id], fetch)
-                        and not _cancelled_unstarted_pages_job(repository, token, by_id[deployment_id], statuses[0], fetch)):
-                    raise CasError(f"Pages deployment {deployment_id} has uncertain external backend state")
-            elif state not in TERMINAL_DEPLOYMENT_STATES:
-                if (run_id is None or _status_job_id(repository, statuses[0], run_id)
-                        != job_in_current_attempt()):
-                    raise CasError(f"Pages deployment {deployment_id} remains nonterminal: {state}")
-                if self_deployment is not None and self_deployment != deployment_id:
-                    raise CasError("multiple current-run Pages deployments remain nonterminal")
-                self_deployment = deployment_id
-        if len(deployments) < 100:
-            return
-    raise CasError("Pages deployment history exceeded the bounded receipt scan")
-
-
-def require_successful_current_deployment(
-    repository: str, token: str, *, run_id: int, run_attempt: int,
-    frontier: Path | None = None, checkpoint_repo: Path | None = None,
-    fetch: Callable[[str, str], object] = _gh_json,
-) -> str:
-    """Bind a protected marker update to this exact successful Pages job."""
-    if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
-            or not token or run_id < 1 or run_attempt < 1):
-        raise CasError("current Pages deployment request is invalid")
-    job_id = _current_compositor_job_id(repository, token, run_id, run_attempt, fetch)
-    frontier_id, archived_self = _verified_deployment_frontier(
-        repository, token, frontier, fetch, checkpoint_repo,
-        current_job=lambda: (run_id, job_id),
-        allowed_current_states=frozenset({"success"}),
-    )
-    matched: list[tuple[int, str]] = []
-    receipts: list[tuple[int, str]] = []
-    if checkpoint_repo is not None and _git(checkpoint_repo, [
-        "rev-parse", "--verify", "refs/remotes/pages-checkpoint",
-    ], check=False).returncode == 0:
-        from pages_deployment_checkpoint import archived_receipts
-        for archived in archived_receipts(checkpoint_repo):
-            deployment_id, state = archived["deployment_id"], archived["status_state"]
-            receipts.append((deployment_id, state))
-            if _status_job_id(repository, {"log_url": archived["status_log_url"]}, run_id) == job_id:
-                matched.append((deployment_id, state))
-    for page in range(1, 101):
-        deployments = fetch(
-            f"repos/{repository}/deployments?environment=github-pages&per_page=100&page={page}", token,
-        )
-        if not isinstance(deployments, list):
-            raise CasError("GitHub deployments response is invalid")
-        for deployment in deployments:
-            if not isinstance(deployment, dict) or deployment.get("environment") != "github-pages":
-                raise CasError("GitHub returned an unexpected Pages deployment")
-            deployment_id = deployment.get("id")
-            if not isinstance(deployment_id, int) or deployment_id < 1:
-                raise CasError("GitHub Pages deployment ID is invalid")
-            if frontier_id is not None and deployment_id <= frontier_id and deployment_id != archived_self:
-                continue
-            statuses = fetch(f"repos/{repository}/deployments/{deployment_id}/statuses?per_page=1", token)
-            if not isinstance(statuses, list) or len(statuses) != 1 or not isinstance(statuses[0], dict):
-                raise CasError(f"Pages deployment {deployment_id} has no receipt")
-            state = statuses[0].get("state")
-            if not isinstance(state, str):
-                raise CasError(f"Pages deployment {deployment_id} has an invalid state")
-            if ((state == "inactive" and not _inactive_has_prior_success(
-                repository, token, deployment_id, statuses[0], fetch,
-            )) or (state in {"failure", "error"} and not _failed_environment_has_no_uncertain_backend(
-                repository, token, statuses[0], fetch,
-            ) and not _backend_cancelled_for_unique_sha(repository, token, deployment, fetch)
-                    and not _cancelled_unstarted_pages_job(repository, token, deployment, statuses[0], fetch))):
-                raise CasError(f"Pages deployment {deployment_id} has uncertain external backend state")
-            receipts.append((deployment_id, state))
-            if _status_job_id(repository, statuses[0], run_id) == job_id:
-                matched.append((deployment_id, state))
-        if len(deployments) < 100:
-            break
-    else:
-        raise CasError("Pages deployment history exceeded the bounded receipt scan")
-    if len(matched) != 1:
-        raise CasError("exact current Pages deployment has no unambiguous success receipt")
-    own_id, own_state = matched[0]
-    if any(deployment_id != own_id and state not in TERMINAL_DEPLOYMENT_STATES
-           for deployment_id, state in receipts):
-        raise CasError("another Pages deployment remains nonterminal before marker update")
-    newer_success = any(deployment_id > own_id and state == "success" for deployment_id, state in receipts)
-    if own_state == "inactive" and newer_success:
-        # GitHub deactivates the old successful environment deployment when
-        # a newer one succeeds. The action-success job proof was checked above.
-        return "superseded"
-    if own_state != "success":
-        raise CasError("exact current Pages deployment has no unambiguous success receipt")
-    if newer_success:
-        return "superseded"
-    return "current"
-
-
 def require_protected_intent_policy(
     repository: str, token: str, *, fetch: Callable[[str, str], object] = _gh_json,
     feed: DirectoryFeedContract = LEGACY_FEED,
@@ -750,14 +401,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
     if feed is LEGACY_FEED:
         current.add_argument("--contract", type=Path, required=True)
     current.add_argument("--plan", type=Path, required=True)
-    receipt = commands.add_parser("require-terminal-deployments")
-    receipt.add_argument("--repository", required=True)
-    receipt.add_argument("--frontier", type=Path)
-    receipt.add_argument("--checkpoint-repo", type=Path)
-    successful = commands.add_parser("require-successful-deployment")
-    successful.add_argument("--repository", required=True)
-    successful.add_argument("--frontier", type=Path)
-    successful.add_argument("--checkpoint-repo", type=Path)
     recent = commands.add_parser("copy-recent-feed")
     recent.add_argument("--source", type=Path, required=True)
     recent.add_argument("--target", type=Path, required=True)
@@ -779,24 +422,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
                 require_current_composition(args.repo, args.remote, args.contract, previous)
         elif args.command == "copy-recent-feed":
             copy_recent_feed(args.source, args.target)
-        elif args.command == "require-terminal-deployments":
-            raw_run = os.environ.get("GITHUB_RUN_ID")
-            raw_attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
-            require_terminal_previous_deployments(
-                args.repository, os.environ.get("GH_TOKEN", ""),
-                run_id=int(raw_run) if raw_run else None,
-                run_attempt=int(raw_attempt) if raw_attempt else None,
-                frontier=args.frontier,
-                checkpoint_repo=args.checkpoint_repo,
-            )
-        elif args.command == "require-successful-deployment":
-            print(require_successful_current_deployment(
-                args.repository, os.environ.get("GH_TOKEN", ""),
-                run_id=int(os.environ["GITHUB_RUN_ID"]),
-                run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
-                frontier=args.frontier,
-                checkpoint_repo=args.checkpoint_repo,
-            ))
         else:
             require_protected_intent_policy(args.repository, os.environ.get("GH_TOKEN", ""))
             if feed is MODERN_FEED:
