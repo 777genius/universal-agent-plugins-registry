@@ -140,7 +140,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
           REQUESTED_MODE: ${{ inputs.mode }}
-          PREVIOUS_SNAPSHOT: ${{ steps.ledger.outputs.path }}
         run: |
           if test "${EVENT_NAME}" = workflow_dispatch; then
             mode="${REQUESTED_MODE}"
@@ -158,13 +157,8 @@ jobs:
           fi
           case "${mode}" in refresh|discover|reconcile) ;; *) exit 1 ;; esac
           echo "value=${mode}" >> "$GITHUB_OUTPUT"
-          # A fresh/empty authenticated refresh becomes discover in the builder.
-          # Only a nonempty authenticated LKG can use the measured refresh budget.
+          # Every mode gets the full budget: a 120 minute refresh repeatedly ran out.
           budget=300
-          if test "${mode}" = refresh && test -n "${PREVIOUS_SNAPSHOT}"; then
-            count="$(python3 -c 'import sys; from pathlib import Path; from scripts.build_discovery_index import load_previous; print(len(load_previous(Path(sys.argv[1]))))' "${PREVIOUS_SNAPSHOT}")"
-            if test "${count}" -gt 0; then budget=120; fi
-          fi
           echo "timeout_minutes=${budget}" >> "$GITHUB_OUTPUT"
       - name: Select prior same-run acquisition checkpoint
         id: resume

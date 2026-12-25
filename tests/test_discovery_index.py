@@ -397,14 +397,14 @@ class DiscoveryIndexTests(unittest.TestCase):
             populated, empty = root / "populated.json", root / "empty.json"
             populated.write_bytes(canonical_json(previous_snapshot([candidate_record("a" * 40)])))
             empty.write_bytes(canonical_json(previous_snapshot([])))
-            cases = [("workflow_dispatch", "", "refresh", populated, "refresh", 120),
+            cases = [("workflow_dispatch", "", "refresh", populated, "refresh", 300),
                      ("workflow_dispatch", "", "refresh", empty, "refresh", 300),
                      ("workflow_dispatch", "", "refresh", "", "refresh", 300),
                      ("workflow_dispatch", "", "discover", populated, "discover", 300),
                      ("schedule", "11 3 * * 0", "", populated, "reconcile", 300),
                      ("schedule", "43 2 * * *", "", populated, "discover", 300),
-                     ("schedule", "17 */6 * * *", "", populated, "refresh", 120),
-                     ("push", "", "", populated, "refresh", 120),
+                     ("schedule", "17 */6 * * *", "", populated, "refresh", 300),
+                     ("push", "", "", populated, "refresh", 300),
                      ("push", "", "", empty, "refresh", 300)]
             for index, (event, schedule, requested, snapshot, mode, budget) in enumerate(cases):
                 with self.subTest(event=event, requested=requested, snapshot=snapshot):
