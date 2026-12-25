@@ -544,36 +544,18 @@ def bounded_package_files(repository: PinnedRepository, package_path: str, *,
         if len(records) > max_files:
             raise DiscoveryInputLimitError(f"package tree exceeds {max_files} files")
     require(bool(records), f"package path {pathspec!r} is empty")
-    # One batched read of every blob. Lazy per-blob reads cost a round trip each,
-    # so a large package could outlast every slice and block publication forever.
-    wanted = "".join(f"{object_id}\n" for object_id in sorted({record[2] for record in records}))
-    git(repository.root, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet", "--no-tags",
-        "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin",
-        input_bytes=wanted.encode("ascii"), **git_options)
-    # Reject deterministic structural failures before cat-file can lazily fetch
-    # any remote blob. Otherwise every resumed slice repeats the same reads
-    # without ever reaching the known file-count or path failure.
-    total = 0
-    for full_path, mode, object_id in records:
-        if budget:
-            budget.check()
-        size_body = git(repository.root, "cat-file", "-s", object_id, **git_options)
-        try:
-            size = int(size_body.strip())
-        except ValueError as error:
-            raise DiscoveryError(f"invalid blob size for {full_path}") from error
-        require(size >= 0, f"package file has invalid size: {full_path}")
-        if size > max_file_bytes:
-            raise DiscoveryInputLimitError(f"package file exceeds {max_file_bytes} bytes: {full_path}")
-        total += size
-        if total > max_tree_bytes:
-            raise DiscoveryInputLimitError(f"package tree exceeds {max_tree_bytes} bytes")
+    # Imported late: skillspector_acquisition imports this module. Batched reads
+    # keep large packages inside a slice, and size and pack limits are enforced
+    # while the blobs are still being transferred.
+    from scripts.skillspector_acquisition import read_blobs
+    blobs = read_blobs(repository, [object_id for _, _, object_id in records], max_files=max_files,
+                       max_file_bytes=max_file_bytes, max_tree_bytes=max_tree_bytes,
+                       budget=budget or WorkBudget(1800))
     result: list[tuple[str, int, bytes]] = []
     for full_path, mode, object_id in records:
-        relative = full_path[len(prefix_with_slash):]
-        body = git(repository.root, "show", f"{repository.revision}:{full_path}", **git_options)
+        body = blobs[object_id]
         require(not body.startswith(LFS_HEADER), f"Git LFS pointer is forbidden: {full_path}")
-        result.append((relative, GIT_MODES[mode], body))
+        result.append((full_path[len(prefix_with_slash):], GIT_MODES[mode], body))
     return result
 
 

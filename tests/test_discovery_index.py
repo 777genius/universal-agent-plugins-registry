@@ -152,26 +152,6 @@ class DiscoveryAcquisitionTests(unittest.TestCase):
             with self.assertRaisesRegex(DiscoveryError, "path must be non-empty ASCII"):
                 bounded_package_files(repository, "plugins/demo")
 
-    def test_package_blobs_are_fetched_in_one_batch(self) -> None:
-        # Regression: per-blob lazy reads could outlast every slice forever.
-        repository = mock.Mock(root=Path("/tmp/inert-mirror"), revision="a" * 40, work_budget=None)
-        tree = b"".join(b"100644 blob " + digit * 40 + b"\tplugins/demo/" + digit + b"\0"
-                        for digit in (b"1", b"2", b"3"))
-        calls = []
-
-        def fake(root, *args, input_bytes=None):
-            calls.append((args, input_bytes))
-            if args[0] == "ls-tree":
-                return tree
-            return b"2\n" if args[0] == "cat-file" else b"{}"
-
-        with mock.patch("scripts.build_discovery_index.git", side_effect=fake):
-            self.assertEqual(len(bounded_package_files(repository, "plugins/demo")), 3)
-        fetches = [(args, body) for args, body in calls if "fetch" in args]
-        self.assertEqual(len(fetches), 1)
-        self.assertEqual(calls[1], fetches[0])
-        self.assertEqual(fetches[0][1], b"".join(digit * 40 + b"\n" for digit in (b"1", b"2", b"3")))
-
     def test_scan_passes_job_token_only_to_remote_acquisition(self) -> None:
         pinned = mock.Mock()
         with mock.patch("scripts.build_discovery_index.PinnedRepository", return_value=pinned) as constructor:

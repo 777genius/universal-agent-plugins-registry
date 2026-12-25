@@ -122,7 +122,7 @@ def repository_states_payload(value, repositories):
 def implementation_digest(root):
     files = [root / "scripts" / name for name in (
         "build_discovery_index.py", "discovery_checkpoint.py", "build_bridges.py",
-        "build_registry.py", "directory_publication.py",
+        "build_registry.py", "directory_publication.py", "skillspector_acquisition.py",
     )] + sorted((root / "schemas").rglob("*.json"))
     return sha256_digest(canonical_json({str(path.relative_to(root)): sha256_digest(path.read_bytes()) for path in files}))
 
