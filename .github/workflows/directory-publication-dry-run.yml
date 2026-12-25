@@ -240,10 +240,13 @@ jobs:
           # Released CLIs pin the production keys. The live feed therefore proves
           # that the gate passes, the throwaway signature that it can refuse.
           gate live-feed/registry/schemas/1
-          if gate ledger/registry/schemas/1; then
+          if gate ledger/registry/schemas/1 >refusal.log 2>&1; then
             echo "released CLI accepted a feed signed with an untrusted key" >&2
             exit 1
           fi
+          # Any other failure would not prove the refusal.
+          cat refusal.log
+          grep -Eq 'unknown directory signing key|invalid directory snapshot signature' refusal.log
           sudo pkill -KILL -u uap-gate || true
       - name: Rehearse the atomic push against a local copy of the remote refs
         run: |

@@ -159,7 +159,8 @@ def publish(
         return cas._git(repo, ["merge-base", "--is-ancestor", older, newer], check=False).returncode == 0
 
     pushed = False
-    for _attempt in range(attempts):
+    # One extra pass only reads the refs, to learn the outcome of the last push.
+    for attempt in range(attempts + 1):
         try:
             state = cas.read_ref_state(repo, remote, FEED.production_ref, FEED.ledger_ref, sequence_tag)
             production, head, tagged = state.main, state.ledger, state.sequence_tag
@@ -175,6 +176,8 @@ def publish(
             return cas.RebasedPublication("published" if pushed else "committed", *expected, head)
         if not is_ancestor(production, head):
             raise cas.CasError("production tag is outside the ledger lineage")
+        if attempt == attempts:
+            break
         new_signed, new_materialized = rebuild(head)
         arguments = [
             "-c", "core.hooksPath=/dev/null", "push", "--atomic",
@@ -207,6 +210,7 @@ def https_feed(feed: Path, scratch: Path) -> Iterator[tuple[str, Path]]:
     (root / FEED.feed_path).symlink_to(feed.resolve(), target_is_directory=True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(root)))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificate, key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
