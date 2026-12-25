@@ -329,12 +329,18 @@ If a fix will not land in time, make `main` match the published content again:
 ### Checks that no longer gate publication
 
 The client matrix, the eleven source-policy cases and the account-runtime
-ceremony are not part of publication; the matrix and its workflow are removed.
+ceremony are not part of publication.
 No promotion intents are created after sequence 51 and no launch-approval tag
 exists; the compositor still validates the existing intents. A package that
 breaks one client can therefore be published if pull-request validation and the
 released-CLI gate accept it. Missing account results remain untested and must not
 update the hero matrix.
+
+To check every client against the live signed catalog, run
+`gh workflow run client-compatibility-check.yml`. It installs, updates and
+removes the packages with the released CLI and runs the source-policy cases. It
+needs no accounts or secrets, has no schedule, and its result never blocks a
+publication.
 
 ### Production observation and Pages composition
 
