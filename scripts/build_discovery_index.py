@@ -544,6 +544,12 @@ def bounded_package_files(repository: PinnedRepository, package_path: str, *,
         if len(records) > max_files:
             raise DiscoveryInputLimitError(f"package tree exceeds {max_files} files")
     require(bool(records), f"package path {pathspec!r} is empty")
+    # One batched read of every blob. Lazy per-blob reads cost a round trip each,
+    # so a large package could outlast every slice and block publication forever.
+    wanted = "".join(f"{object_id}\n" for object_id in sorted({record[2] for record in records}))
+    git(repository.root, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet", "--no-tags",
+        "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin",
+        input_bytes=wanted.encode("ascii"), **git_options)
     # Reject deterministic structural failures before cat-file can lazily fetch
     # any remote blob. Otherwise every resumed slice repeats the same reads
     # without ever reaching the known file-count or path failure.
