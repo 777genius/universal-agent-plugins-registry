@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -43,6 +44,8 @@ COMPOSITOR_JOB_NAME = "Serialize, authenticate, and deploy the latest approved c
 INTENT_CREATION_RULESET = "Directory promotion intent publisher creation"
 INTENT_IMMUTABLE_RULESET = "Directory promotion intent immutable"
 DIRECTORY_PUBLISHER_APP_ID = 4684827
+PAGES_FEED_SEQUENCES = 10
+SEQUENCE_FILE = re.compile(r"([0-9]{20})(?:\.envelope)?\.json")
 
 
 @dataclass(frozen=True)
@@ -313,6 +316,23 @@ def require_current_composition(
     current = select_composition(repo, remote, contract, feed=feed)
     if current != previous:
         raise CasError("Pages composition became stale before external deploy")
+
+
+def copy_recent_feed(source: Path, target: Path, keep: int = PAGES_FEED_SEQUENCES) -> None:
+    """Replace a deployed feed with its newest sequences; the ledger keeps all."""
+    files = [path.relative_to(source) for path in source.rglob("*") if path.is_file()]
+    sequences = {path: match.group(1) for path in files if (match := SEQUENCE_FILE.fullmatch(path.name))}
+    recent = set(sorted(set(sequences.values()))[-keep:])
+    selected = [path for path in files if path not in sequences or sequences[path] in recent]
+    latest = json.loads((source / "latest.json").read_bytes())
+    named = {Path(value) for key, value in latest.items() if key.endswith("_path")}
+    if not named or not named <= set(selected):
+        raise CasError("latest feed pointer names an artifact outside the deployed sequences")
+    if target.exists():
+        shutil.rmtree(target)
+    for path in selected:
+        (target / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / path, target / path)
 
 
 def _gh_json(path: str, token: str) -> object:
@@ -738,6 +758,9 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
     successful.add_argument("--repository", required=True)
     successful.add_argument("--frontier", type=Path)
     successful.add_argument("--checkpoint-repo", type=Path)
+    recent = commands.add_parser("copy-recent-feed")
+    recent.add_argument("--source", type=Path, required=True)
+    recent.add_argument("--target", type=Path, required=True)
     policy = commands.add_parser("require-intent-policy")
     policy.add_argument("--repository", required=True)
     args = parser.parse_args()
@@ -754,6 +777,8 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
             else:
                 previous = CompositionPlan(**json.loads(args.plan.read_text(encoding="utf-8")))
                 require_current_composition(args.repo, args.remote, args.contract, previous)
+        elif args.command == "copy-recent-feed":
+            copy_recent_feed(args.source, args.target)
         elif args.command == "require-terminal-deployments":
             raw_run = os.environ.get("GITHUB_RUN_ID")
             raw_attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
