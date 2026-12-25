@@ -7,7 +7,7 @@ const props = defineProps<{ plugin: RegistryPlugin }>()
 const targets = defineModel<ClientID[]>('targets', { required: true })
 const autoDetect = defineModel<boolean>('autoDetect', { required: true })
 const { asset } = useSite()
-const { current, expired, published } = useDirectoryStatus()
+const { current, published } = useDirectoryStatus()
 const autoOption = {
   label: 'All installed agents (recommended)',
   summary: 'All installed agents',
@@ -21,7 +21,6 @@ const targetOptions = computed(() => clients.map(client => ({
   disabled: !props.plugin.client_support.clients.includes(client.id),
   description: (() => {
     if (!published.value) return 'Unavailable: review data is not installation authority'
-    if (expired.value) return 'Unavailable: signed Directory snapshot expired'
     const source = expectedDistribution(props.plugin, [client.id])
     const target = source?.targets.find(item => item.client === client.id)
     if (client.id === 'chatgpt') return target?.app_binding ? 'Verified connection; finish setup in ChatGPT' : 'Not available for ChatGPT'
@@ -78,8 +77,7 @@ watch(availableClients, (next) => {
     <div v-if="!commands && removeCommand" class="command-stack">
       <CommandSnippet label="Remove" kind="remove" :command="removeCommand" />
     </div>
-    <p v-if="expired" class="install-panel__notice" role="status"><strong>Commands unavailable: stale Directory.</strong> This signed snapshot has expired. Browse its history, then return after a fresh snapshot is published.</p>
-    <p v-else-if="!published" class="install-panel__notice" role="status"><strong>Commands unavailable in review preview.</strong> Unresolved data is for review only; production commands require a published signed Directory snapshot.</p>
+    <p v-if="!published" class="install-panel__notice" role="status"><strong>Commands unavailable in review preview.</strong> Unresolved data is for review only; production commands require a published signed Directory snapshot.</p>
     <p v-else-if="retired" class="install-panel__notice" role="status"><strong>Commands unavailable: retired product.</strong> Every release policy is revoked. New installs are unavailable; existing installs can only be removed.</p>
     <p v-else-if="!autoDetect && !hasCompleteSource" class="install-panel__notice"><strong>Commands unavailable.</strong> {{ resolution.unavailable_reason }}</p>
     <p v-if="autoDetect && commands" class="install-panel__notice"><strong>Automatic detection.</strong> The CLI checks this plugin against installed agents, skips incompatible ones, and lets you confirm the targets. ChatGPT is included only when this plugin provides a verified connection.</p>

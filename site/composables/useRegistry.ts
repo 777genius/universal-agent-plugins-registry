@@ -49,7 +49,7 @@ export function useRegistry(): RegistryIndex {
       } catch (error) {
         registry.value.plugins = registry.value.plugins.filter(plugin => plugin.trust_state !== 'conformant_unreviewed')
         status.value = {
-          state: error instanceof Error && /stale|expired/i.test(error.message) ? 'stale' : 'unavailable',
+          state: error instanceof Error && /stale/i.test(error.message) ? 'stale' : 'unavailable',
           count: 0,
           message: error instanceof Error ? error.message : 'Signed Discovery Index is unavailable',
         }

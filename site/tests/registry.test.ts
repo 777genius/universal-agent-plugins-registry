@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { authenticationLabel, CLIENTS, defaultDistribution, deliveryLabel, directoryIsExpired, expectedDistribution, githubSourceUrl, isPinnedExternalSource, isRetiredPlugin, mirroredIconPath, parseDirectoryData, parseRegistryIndex, resolveDistribution, targetAuthenticationLabel, validationLabel, vendorInstaller } from '../utils/registry.ts'
+import { authenticationLabel, CLIENTS, defaultDistribution, deliveryLabel, expectedDistribution, githubSourceUrl, isPinnedExternalSource, isRetiredPlugin, mirroredIconPath, parseDirectoryData, parseRegistryIndex, resolveDistribution, targetAuthenticationLabel, validationLabel, vendorInstaller } from '../utils/registry.ts'
 import { catalogVisiblePlugins } from '../utils/filter.ts'
 import { pluginCommands } from '../utils/commands.ts'
 import type { ClientID } from '../types/registry.ts'
@@ -521,15 +521,6 @@ describe('registry parsing', () => {
       assert.equal(resolution.fallback_reason ?? null, vector.expected.fallback_reason, vector.id)
       assert.equal(resolution.unavailable_reason, vector.expected.unavailable_reason, vector.id)
     }
-  })
-
-  it('uses expiry only to gate current claims, without changing resolver evidence or selection', () => {
-    const directory = parseDirectoryData(snapshotFixture, 'published_snapshot')
-    const before = resolveDistribution(directory.plugins[0]!, ['codex'])
-    assert.equal(directoryIsExpired(directory, Date.parse('2026-09-18T23:59:59Z')), false)
-    assert.equal(directoryIsExpired(directory, Date.parse('2026-09-19T00:00:00Z')), true)
-    const after = resolveDistribution(directory.plugins[0]!, ['codex'])
-    assert.deepEqual(after, before)
   })
 
   it('fails closed on malformed or non-increasing publication instants', () => {

@@ -3,7 +3,7 @@ import type { ClientID } from '~/types/registry'
 import { authenticationLabel, deliveryLabel, evidenceLabel, githubSourceUrl, isRetiredPlugin, resolveDistribution, targetAuthenticationLabel, validationLabel, vendorInstaller } from '~/utils/registry'
 const route = useRoute()
 const registry = useRegistry()
-const { current, expired, published } = useDirectoryStatus()
+const { current, published } = useDirectoryStatus()
 const { pluginIcon, repositoryUrl } = useSite()
 const plugin = registry.plugins.find(item => item.name === route.params.slug)
 
@@ -39,7 +39,7 @@ useHead({ link: [{ rel: 'canonical', href: canonical }] })
       <article class="plugin-profile">
         <div class="plugin-profile__heading">
           <span v-if="iconURL" class="plugin-profile__icon"><img :src="iconURL" alt="" width="54" height="54" /></span>
-          <div><div class="plugin-profile__meta"><span class="source-pill">{{ autoDetect && current ? 'Source selected after agent detection' : installCandidate ? 'Install candidate' : expired ? 'Stale Directory · history only' : !published ? 'Review preview · history only' : 'Unavailable provenance' }}<template v-if="installCandidate"> · {{ installCandidate.label }}</template></span><span v-if="installCandidate">v{{ installCandidate.version }} · release {{ installCandidate.release_sequence }}</span></div><h1>{{ plugin.display_name }}</h1></div>
+          <div><div class="plugin-profile__meta"><span class="source-pill">{{ autoDetect && current ? 'Source selected after agent detection' : installCandidate ? 'Install candidate' : !published ? 'Review preview · history only' : 'Unavailable provenance' }}<template v-if="installCandidate"> · {{ installCandidate.label }}</template></span><span v-if="installCandidate">v{{ installCandidate.version }} · release {{ installCandidate.release_sequence }}</span></div><h1>{{ plugin.display_name }}</h1></div>
         </div>
         <p class="plugin-profile__description">{{ plugin.description }}</p>
         <dl v-if="installCandidate" class="plugin-facts">
@@ -51,7 +51,6 @@ useHead({ link: [{ rel: 'canonical', href: canonical }] })
         </dl>
         <p v-if="autoDetect && current">The CLI checks the plugin against your installed agents, selects one compatible source for the complete target set, and shows the exact plan before changing anything.</p>
         <p v-else-if="resolution.fallback_reason && current"><strong>Fallback reason:</strong> {{ resolution.fallback_reason }}</p>
-        <p v-if="expired">This signed Directory snapshot is stale. Install-candidate claims and commands are disabled; the entries below remain available as product history.</p>
         <p v-else-if="!published">This is unresolved review data, not installation authority. Install-candidate claims and commands are disabled; production uses a published signed Directory snapshot.</p>
         <p v-else-if="!autoDetect && !installCandidate">{{ resolution.unavailable_reason }} The entries below are product history, not install candidates.</p>
         <p v-if="retired"><strong>Retired product.</strong> Every release policy is revoked, so this entry is hidden from the catalog and kept as product history. Existing installs can only be removed.</p>

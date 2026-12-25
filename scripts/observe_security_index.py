@@ -55,7 +55,7 @@ def fetch(opener: urllib.request.OpenerDirector, url: str, maximum: int) -> byte
 
 
 def observe_once(
-    origin: str, trusted_keys: Path, minimum_sequence: int, *, include_expiry: bool = False,
+    origin: str, trusted_keys: Path, minimum_sequence: int,
 ) -> dict[str, object]:
     minimum_sequence = require_public_sequence(minimum_sequence, "minimum sequence")
     opener = urllib.request.build_opener(NoRedirect())
@@ -103,12 +103,6 @@ def observe_once(
             "observed_at": format_timestamp(now),
             "latest_digest": sha256_digest(latest_body),
         }
-        if include_expiry:
-            observation.update({
-                "observation_schema_version": 2,
-                "feed": "security",
-                "expires_at": snapshot["expires_at"],
-            })
         return observation
 
 
@@ -119,7 +113,6 @@ def main() -> int:
     parser.add_argument("--minimum-sequence", required=True, type=parse_public_sequence)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--attempts", type=int, default=6)
-    parser.add_argument("--include-expiry", action="store_true", help="emit freshness observation schema 2")
     args = parser.parse_args()
     if not args.origin.startswith("https://") or not 1 <= args.attempts <= 6:
         print("Security observation failed: invalid observer arguments", file=sys.stderr)
@@ -129,7 +122,6 @@ def main() -> int:
         try:
             observation = observe_once(
                 args.origin, args.trusted_keys, args.minimum_sequence,
-                include_expiry=args.include_expiry,
             )
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_bytes(canonical_json(observation))
