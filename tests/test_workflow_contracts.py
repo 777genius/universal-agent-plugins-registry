@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +23,7 @@ LIVE = ROOT / ".github/workflows/live-e2e.yml"
 PAGES = ROOT / ".github/workflows/pages.yml"
 VALIDATE = ROOT / ".github/workflows/validate.yml"
 DIRECTORY_PUBLICATION = ROOT / ".github/workflows/directory-publication.yml"
+CLIENT_CHECK = ROOT / ".github/workflows/client-compatibility-check.yml"
 DISCOVERY_INDEX = ROOT / ".github/workflows/discovery-index.yml"
 SECURITY_INDEX = ROOT / ".github/workflows/security-index.yml"
 PAGES_COMPOSITOR = ROOT / ".github/workflows/pages-production-compositor.yml"
@@ -63,12 +65,164 @@ class WorkflowContractTests(unittest.TestCase):
         browser = next(step for step in pr_steps if step.get("run") == "pnpm test:browser")
         self.assertGreater(pr_steps.index(finalizer), pr_steps.index(browser))
 
-    def test_catalog_apparmor_allowance_is_exact(self) -> None:
+    def test_client_check_is_manual_only_and_has_no_credentials(self) -> None:
+        workflow = load(CLIENT_CHECK)
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(set(workflow["jobs"]), {"check"})
+        job = workflow["jobs"]["check"]
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(job["permissions"], {"contents": "read", "attestations": "read"})
+        self.assertNotIn("environment", job)
+        self.assertNotIn("secrets.", CLIENT_CHECK.read_text())
+        for path in (ROOT / ".github/workflows").glob("*.y*ml"):
+            if path != CLIENT_CHECK:
+                self.assertNotIn(CLIENT_CHECK.name, path.read_text())
+        for step in job["steps"]:
+            self.assertNotIn("continue-on-error", step)
+            if step.get("uses", "").startswith("actions/checkout"):
+                self.assertEqual(step["with"]["persist-credentials"], "false")
+            if "GH_TOKEN" in step.get("env", {}):
+                self.assertIn("Download and authenticate", step["name"])
+                self.assertNotIn("catalog_publication_readiness.py", step["run"])
+        body = commands(job)
+        self.assertIn("catalog_publication_readiness.py produce", body)
+        self.assertIn("--feed live --trusted-keys registry/publication/trusted-keys.json", body)
+        self.assertIn("run_source_policy_conformance.py", body)
+
+    def test_client_check_requires_isolation_before_untrusted_execution(self) -> None:
+        producer = load(CLIENT_CHECK)["jobs"]["check"]
+        self.assertEqual(producer["runs-on"], "ubuntu-24.04")
+        install = next(step for step in producer["steps"] if step.get("name") == "Install the current stable Ubuntu bubblewrap package and record namespace policy")
+        preflight = next(step for step in producer["steps"] if step.get("name", "").startswith("Require Linux child confinement"))
+        self.assertIn("sudo apt-get update", install["run"])
+        self.assertIn('"bubblewrap=$candidate"', install["run"])
+        self.assertIn("dpkg-query", install["run"])
+        self.assertIn("apparmor_restrict_unprivileged_userns", install["run"])
+        self.assertNotIn("sysctl -w", install["run"])
+        self.assertNotIn("systemctl", install["run"])
+        self.assertNotIn("chmod", install["run"])
+        self.assertNotIn("if", preflight)
+        self.assertNotIn("continue-on-error", preflight)
+        self.assertEqual(preflight["run"], "python3 -m unittest tests.test_catalog_process_isolation -v")
+        self.assertLess(producer["steps"].index(install), producer["steps"].index(preflight))
+        self.assertEqual(preflight["env"], {"UAP_REQUIRE_PROCESS_ISOLATION": "1"})
+        install_client = next(step for step in producer["steps"] if step.get("name") == "Install exact public clients without account credentials")
+        self.assertLess(producer["steps"].index(preflight), producer["steps"].index(install_client))
+        self.assertIn("from catalog_process_isolation import run_isolated", install_client["run"])
+        self.assertIn("writable_root=root.resolve()", install_client["run"])
+        self.assertIn("read_only_paths=(node_root,)", install_client["run"])
+        self.assertNotRegex(install_client["run"], r"(?m)^\s*npm (?:install|audit)")
+
+    def test_catalog_npm_install_and_audit_use_only_the_isolated_allowlisted_environment(self) -> None:
+        producer = load(CLIENT_CHECK)["jobs"]["check"]
+        install = next(step for step in producer["steps"] if step.get("name") == "Install exact public clients without account credentials")
+        code = install["run"].split("python3 - <<'PY'\n", 1)[1].split("\nPY", 1)[0]
+        prelude = '''import json,os,shutil,subprocess,sys,types
+from pathlib import Path
+shutil.which=lambda name: '/usr/bin/true'
+module=types.ModuleType('catalog_process_isolation')
+def isolated(argv, **kwargs):
+    root=Path(os.environ['TOOLS_ROOT']).resolve()
+    assert kwargs['writable_root'] == kwargs['cwd'] == root
+    assert kwargs['timeout'] == (60 if argv[1] == '--version' else 600)
+    assert 'GITHUB_TOKEN' not in kwargs['env']
+    assert kwargs['env']['HOME'] == str(root/'home')
+    assert kwargs['env']['NPM_CONFIG_CACHE'] == str(root/'npm-cache')
+    assert kwargs['read_only_paths'] == (Path('/usr'),)
+    if argv[1] == 'install':
+        lock = {}
+        for name,key,integrity in (('@openai/codex','CODEX_VERSION','CODEX_NPM_INTEGRITY'),('@anthropic-ai/claude-code','CLAUDE_CODE_VERSION','CLAUDE_CODE_NPM_INTEGRITY'),('@github/copilot','COPILOT_VERSION','COPILOT_NPM_INTEGRITY'),('@modelcontextprotocol/inspector','INSPECTOR_VERSION','INSPECTOR_NPM_INTEGRITY')):
+            path=root/'node_modules'/name/'package.json'
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text(json.dumps({'version':os.environ[key]}))
+            lock['node_modules/'+name] = {'version':os.environ[key], 'integrity':os.environ[integrity]}
+        if os.environ['FAIL_PHASE'] == 'integrity': lock['node_modules/@openai/codex']['integrity'] = 'wrong'
+        (root/'package-lock.json').write_text(json.dumps({'packages':lock}))
+    with (root/'calls').open('a') as stream: stream.write(argv[1]+'\\n')
+    return subprocess.CompletedProcess(argv, 1 if os.environ['FAIL_PHASE']==argv[1] else 0, ('codex-cli '+os.environ['CODEX_VERSION'] if argv[1]=='--version' else ''), '')
+module.run_isolated=isolated
+sys.modules['catalog_process_isolation']=module
+'''
+        for phase, expected in (("none", True), ("install", False), ("audit", False), ("integrity", False), ("--version", False)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "tools"
+                environment = {
+                    "PATH": os.environ["PATH"], "TOOLS_ROOT": str(root), "FAIL_PHASE": phase,
+                    "GITHUB_TOKEN": "fixture-must-not-reach-child",
+                    "CODEX_VERSION": "0.164.0", "CODEX_NPM_INTEGRITY": "fixture-codex",
+                    "CLAUDE_CODE_NPM_INTEGRITY": "fixture-claude", "COPILOT_NPM_INTEGRITY": "fixture-copilot", "INSPECTOR_NPM_INTEGRITY": "fixture-inspector",
+                    "CLAUDE_CODE_VERSION": "2.1.251", "COPILOT_VERSION": "1.0.82", "INSPECTOR_VERSION": "2.1.0",
+                }
+                result = subprocess.run(["python3", "-c", prelude + code], cwd=directory, env=environment, capture_output=True)
+                self.assertEqual(result.returncode == 0, expected, result.stderr.decode())
+                self.assertEqual((root / "calls").read_text(), "install\n" if phase == "install" else "install\naudit\n" + ("--version\n" if phase in ("none", "--version") else ""))
+
+    def test_opencode_fixture_build_is_native_hermetic_and_wired_before_the_matrix_proof(self) -> None:
+        producer = load(CLIENT_CHECK)["jobs"]["check"]
+        fixture = next(step for step in producer["steps"] if step.get("name") == "Build the native OpenCode fixture")
+        proof = next(step for step in producer["steps"] if step.get("name") == "Prove the exact catalog matrix in fresh credential-free roots")
+        self.assertLess(producer["steps"].index(fixture), producer["steps"].index(proof))
+        self.assertEqual(fixture["env"]["GOTELEMETRY"], "off")
+        self.assertIn("catalog-tools/fixture-home", fixture["env"]["HOME"])
+        for hardening in ("CGO_ENABLED=0", "GO111MODULE=off", "GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=''", "-trimpath"):
+            self.assertIn(hardening, fixture["run"])
+        self.assertIn("tests/fixtures/opencode-fixture.go", fixture["run"])
+        built = re.search(r'-o "\$\{TOOLS_ROOT\}/([^"]+)"', fixture["run"])
+        self.assertIsNotNone(built)
+        self.assertIn('--opencode "$RUNNER_TEMP/catalog-tools/%s"' % built.group(1), proof["run"])
+
+    def test_catalog_apparmor_allowance_is_exact_root_owned_and_always_cleaned(self) -> None:
         rules = [line.strip() for line in (ROOT / "tests/e2e/catalog-bwrap.apparmor").read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(rules, [
             "abi <abi/4.0>,", "include <tunables/global>",
             "profile uap-catalog-bwrap /usr/bin/bwrap flags=(unconfined) {", "userns,", "}",
         ])
+        steps = load(CLIENT_CHECK)["jobs"]["check"]["steps"]
+        profile = next(step for step in steps if step.get("id") == "isolation_profile")
+        cleanup = next(step for step in steps if step.get("name") == "Remove only this job's ephemeral AppArmor allowance")
+        preflight = next(step for step in steps if step.get("name", "").startswith("Require Linux child confinement"))
+        self.assertNotIn("if", profile)
+        self.assertNotIn("continue-on-error", profile)
+        self.assertLess(steps.index(profile), steps.index(preflight))
+        self.assertIs(steps[-1], cleanup)
+        self.assertEqual(cleanup["if"], "${{ always() && steps.isolation_profile.outputs.profile_owned == 'true' }}")
+        body = profile["run"]
+        for guard in (
+            'test "$GITHUB_ACTIONS" = true', 'test ! -e "$profile"', 'test ! -L "$profile"',
+            "root:root:755", "root:root:644", "sudo grep -R -q -F /usr/bin/bwrap /etc/apparmor.d",
+            "^uap-catalog-bwrap ", "--skip-kernel-load --skip-cache tests/e2e/catalog-bwrap.apparmor",
+            "sudo install -o root -g root -m 0644", '--add --skip-cache "$profile"',
+        ):
+            self.assertIn(guard, body)
+        self.assertLess(body.index("--skip-kernel-load"), body.index('echo "profile_owned=true"'))
+        self.assertLess(body.index('echo "profile_owned=true"'), body.index("sudo install"))
+        self.assertNotIn("--replace", body)
+        self.assertIn('--remove --skip-cache "$profile" || status=$?', cleanup["run"])
+        self.assertIn('sudo rm -- "$profile"', cleanup["run"])
+        self.assertIn('exit "$status"', cleanup["run"])
+        for forbidden in ("sysctl -w", "/etc/sysctl", "systemctl", "aa-disable", "rm -r", "sudo bwrap", "|| true"):
+            self.assertNotIn(forbidden, body + cleanup["run"])
+
+    def test_catalog_readiness_downloads_and_runs_exactly_one_released_cli(self) -> None:
+        workflow = load(CLIENT_CHECK)
+        steps = workflow["jobs"]["check"]["steps"]
+        downloads = [step for step in steps if "release download" in step.get("run", "")
+                     and "777genius/universal-agent-plugins" in step["run"] and "plugin-kit-ai" not in step["run"]]
+        self.assertEqual([step["name"] for step in downloads], ["Download and authenticate the exact released CLI before execution"])
+        download = downloads[0]
+        self.assertNotIn("if", download)
+        self.assertNotIn("continue-on-error", download)
+        self.assertEqual(download["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertNotIn("inputs.", download["run"])
+        self.assertIn("gh attestation verify", download["run"])
+        self.assertIn('assert manifest["commit"] == os.environ["AGENTPLUGINS_COMMIT"]', download["run"])
+        producer = commands(workflow["jobs"]["check"])
+        self.assertIn('--binary "$RUNNER_TEMP/release/agentplugins_${AGENTPLUGINS_VERSION}_linux_amd64"', producer)
+        with mock.patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            import catalog_publication_readiness as readiness
+        self.assertEqual(readiness.CLI["version"], workflow["env"]["AGENTPLUGINS_VERSION"])
+        self.assertEqual(readiness.CLI["commit"], workflow["env"]["AGENTPLUGINS_COMMIT"])
+        self.assertIn(readiness.CLI["binary_digest"].removeprefix("sha256:"), download["run"])
 
     def test_every_launch_harness_invocation_supplies_the_explicit_uap_sha(self) -> None:
         command = re.compile(r"run_launch_evidence_e2e\.py(?:[^\n]*\\\n)*[^\n]*")
