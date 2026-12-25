@@ -86,8 +86,6 @@ def observe_once(
         now = datetime.now(timezone.utc)
         if now < parse_timestamp(snapshot["generated_at"], "generated_at"):
             raise PublicationError("Security production snapshot is not active yet")
-        if now >= parse_timestamp(snapshot["expires_at"], "expires_at"):
-            raise PublicationError("Security production snapshot is expired")
         envelope = parse_json_bytes(
             read_bytes_bounded(feed / latest["envelope_path"], latest["fetch_contract"]["envelope_max_bytes"]),
             "Security envelope", max_bytes=latest["fetch_contract"]["envelope_max_bytes"],

@@ -33,9 +33,8 @@ def main() -> int:
         if args.now:
             now = parse_timestamp(args.now, "now")
             generated = parse_timestamp(snapshot["generated_at"], "generated_at")
-            expires = parse_timestamp(snapshot["expires_at"], "expires_at")
-            if now < generated or now >= expires:
-                raise PublicationError("Discovery snapshot is not currently valid")
+            if now < generated:
+                raise PublicationError("Discovery snapshot is not yet valid")
         print(f"verified Discovery sequence {snapshot['sequence']} with {len(snapshot['records'])} records")
         return 0
     except (PublicationError, OSError, ValueError) as error:

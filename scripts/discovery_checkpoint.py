@@ -232,7 +232,7 @@ class DiscoveryCheckpoint:
             parsed = parse_timestamp(timestamp, "checkpoint.generated_at")
         except PublicationError as error:
             raise ValueError("Discovery checkpoint: invalid timestamp") from error
-        check(0 <= (self.now - parsed).total_seconds() <= 86400, "stale or future checkpoint")
+        check(parsed <= self.now, "future checkpoint")
 
     def read(self, path, kind):
         check(not path.is_symlink() and path.stat().st_size <= MAX_BYTES, "invalid file or size")

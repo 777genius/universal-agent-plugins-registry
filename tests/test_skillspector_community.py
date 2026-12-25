@@ -56,7 +56,7 @@ def discover(plugins, *, previous=(), previous_summary=None, budget=None):
 
 
 class CommunityFeedTests(unittest.TestCase):
-    def test_signed_feed_expiry_pointer_and_both_payloads_are_authenticated(self):
+    def test_signed_feed_age_pointer_and_both_payloads_are_authenticated(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             seed = bytes(range(32))
@@ -85,8 +85,9 @@ class CommunityFeedTests(unittest.TestCase):
             self.assertEqual(plugins[0]['source'], {'repository': 'owner/repo', 'revision': 'a' * 40, 'path': 'packages/demo'})
             self.assertEqual(plugins[0]['tree_digest'], row['tree_digest'])
             self.assertEqual(identity['state'], 'resolved')
+            self.assertEqual(load(bodies, datetime(2126, 9, 1, tzinfo=timezone.utc))[1], identity)
             with self.assertRaises(discovery.DiscoveryError):
-                load(bodies, datetime(2026, 9, 1, tzinfo=timezone.utc))
+                load(bodies, datetime(2026, 1, 1, tzinfo=timezone.utc))
             pointer = json.loads(bodies['latest.json'])
             for field in ('snapshot_path', 'search_path'):
                 altered = dict(bodies)

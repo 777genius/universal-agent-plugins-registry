@@ -370,8 +370,9 @@ class DiscoveryCheckpointTests(unittest.TestCase):
             builder.acquire_candidate(api=FixtureAPI("a" * 40), config=CONFIG, mode="discover", previous_records=[], checkpoint=checkpoint)
             path = checkpoint.path
             original = path.read_bytes()
-            with self.assertRaisesRegex(ValueError, "stale"):
-                self.checkpoint(temporary, now=NOW + timedelta(days=1, seconds=1))
+            self.checkpoint(temporary, now=NOW + timedelta(days=365))
+            with self.assertRaisesRegex(ValueError, "future"):
+                self.checkpoint(temporary, now=NOW - timedelta(seconds=1))
             for mutation in ("digest", "truncated", "coverage", "traversal", "unknown", "queue_type"):
                 with self.subTest(mutation=mutation):
                     value = json.loads(original)

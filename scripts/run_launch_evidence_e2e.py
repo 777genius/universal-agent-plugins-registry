@@ -1284,7 +1284,6 @@ def portable_ed25519_verify(public_key: bytes, message: bytes, signature: bytes)
 
 def validated_directory_environment(
     origin: str, snapshot_path: Path, envelope_path: Path, trust_path: Path,
-    *, allow_expired: bool = False,
 ) -> tuple[dict[str, str], dict[str, Any], str]:
     parsed = urlsplit(origin)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -1308,8 +1307,6 @@ def validated_directory_environment(
         now = current_utc()
         if now < parse_timestamp(snapshot["generated_at"], "generated_at"):
             raise PublicationError("Directory snapshot is not yet valid")
-        if not allow_expired and now >= parse_timestamp(snapshot["expires_at"], "expires_at"):
-            raise PublicationError("Directory snapshot is expired")
     except (PublicationError, OSError, KeyError, TypeError) as error:
         raise ValueError(f"invalid signed Directory: {error}") from error
     digest = "sha256:" + hashlib.sha256(snapshot_bytes).hexdigest()
@@ -1380,7 +1377,7 @@ def production_identity_from_materialized_ledger(root: Path) -> dict[str, Any]:
 
 def fetch_production_directory(
     destination: Path, *, expected_publication_id: str, expected_sequence: int,
-    expected_snapshot_digest: str, expected_source_commit: str, allow_expired: bool = False,
+    expected_snapshot_digest: str, expected_source_commit: str,
 ) -> tuple[dict[str, str], dict[str, Any], str]:
     """Fetch pointer/envelope/snapshot from the checked-in production origin.
 
@@ -1423,7 +1420,7 @@ def fetch_production_directory(
     envelope_path.write_bytes(envelope_body)
     shutil.copy2(PRODUCTION_DIRECTORY_TRUST, trust_path)
     environment, snapshot, digest = validated_directory_environment(
-        origin, snapshot_path, envelope_path, trust_path, allow_expired=allow_expired,
+        origin, snapshot_path, envelope_path, trust_path,
     )
     if snapshot["sequence"] != latest["sequence"]:
         raise ValueError("production Directory pointer and signed snapshot sequence disagree")

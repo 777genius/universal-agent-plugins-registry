@@ -107,7 +107,7 @@ def read_json(path: Path, *, canonical: bool = False, limit: int = LIMIT):
     return value
 
 
-def load_feed(root: Path, keys: Path, *, baseline: bool = False) -> tuple[dict, dict]:
+def load_feed(root: Path, keys: Path) -> tuple[dict, dict]:
     latest = read_json(root / "latest.json", canonical=True, limit=publication.MAX_LATEST_BYTES)
     publication.validate_latest(latest)
     # validate_latest constrains paths, but also reject filesystem indirection.
@@ -123,7 +123,6 @@ def load_feed(root: Path, keys: Path, *, baseline: bool = False) -> tuple[dict, 
     require(snapshot["sequence"] == latest["sequence"] == envelope["sequence"], "feed sequence mismatch")
     now = datetime.now(timezone.utc)
     require(publication.parse_timestamp(snapshot["generated_at"], "generated_at") <= now, "future feed")
-    require(baseline or now < publication.parse_timestamp(snapshot["expires_at"], "expires_at"), "expired candidate")
     return snapshot, {"sequence": snapshot["sequence"], "snapshot_digest": digest(body)}
 
 
@@ -876,7 +875,7 @@ def check_static_package(package: Path, selection: dict) -> None:
 def canonical_inputs(args: argparse.Namespace) -> tuple[dict, dict]:
     """Reconstruct the complete proof from authenticated feeds and invocation."""
     snapshot, identity = load_feed(args.feed, args.trusted_keys)
-    baseline, baseline_identity = load_feed(args.baseline_feed, args.trusted_keys, baseline=True)
+    baseline, baseline_identity = load_feed(args.baseline_feed, args.trusted_keys)
     require(baseline_identity["sequence"] < identity["sequence"], "baseline must precede candidate")
     ctx = context(args, snapshot, identity)
     expected = expected_artifact(snapshot, baseline, baseline_identity, ctx)

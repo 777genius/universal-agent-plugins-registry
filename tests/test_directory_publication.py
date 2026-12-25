@@ -442,7 +442,7 @@ class CanonicalAndSignatureTests(unittest.TestCase):
 
 
 class ClientContractTests(unittest.TestCase):
-    def test_valid_floor_rollback_and_expiry(self) -> None:
+    def test_valid_floor_rollback_and_age(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             feed = install_fixture_feed(Path(tmp))
             common = ("--feed", str(feed), "--trusted-keys", str(FIXTURES / "trusted-keys.json"))
@@ -451,11 +451,8 @@ class ClientContractTests(unittest.TestCase):
             rollback = run_script("verify_directory_publication.py", *common, "--now", "2026-08-21T00:00:00Z", "--minimum-sequence", "16")
             self.assertNotEqual(rollback.returncode, 0)
             self.assertIn("below local floor", rollback.stderr)
-            expired = run_script("verify_directory_publication.py", *common, "--now", "2026-09-20T00:00:00Z")
-            self.assertNotEqual(expired.returncode, 0)
-            self.assertIn("expired", expired.stderr)
-            recovery = run_script("verify_directory_publication.py", *common, "--now", "2026-09-20T00:00:00Z", "--allow-expired-ledger")
-            self.assertEqual(recovery.returncode, 0, recovery.stderr)
+            old = run_script("verify_directory_publication.py", *common, "--now", "2126-09-20T00:00:00Z")
+            self.assertEqual(old.returncode, 0, old.stderr)
 
     def test_latest_pointer_is_strictly_relative_and_bounded(self) -> None:
         latest = fixture_json("latest.json")

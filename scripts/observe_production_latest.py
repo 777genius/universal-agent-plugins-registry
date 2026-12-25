@@ -34,7 +34,6 @@ def main() -> int:
                     expected_sequence=args.publication_sequence,
                     expected_snapshot_digest=args.publication_snapshot_digest,
                     expected_source_commit=args.publication_source_commit,
-                    allow_expired=True,
                 )
             break
         except ValueError as error:

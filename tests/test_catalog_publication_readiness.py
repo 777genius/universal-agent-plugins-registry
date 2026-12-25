@@ -98,11 +98,11 @@ class CatalogContractTests(unittest.TestCase):
 
     def test_frozen_signed_feeds_authenticate_untouched_bytes_and_provenance(self):
         # This loads original signed bytes, not catalog()'s synthetic unit
-        # context. Only expiry is relaxed by baseline=True.
+        # context.
         keys = ROOT / "registry/publication/trusted-keys.json"
         for feed, sequence, key_id in ((SIGNED48_FEED, 48, "uap-directory-2026-01"), (SIGNED49_FEED, 49, "uap-directory-2026-11")):
             with self.subTest(sequence=sequence):
-                snapshot, identity = gate.load_feed(feed, keys, baseline=True)
+                snapshot, identity = gate.load_feed(feed, keys)
                 provenance = json.loads((feed / "provenance.json").read_text())
                 self.assertEqual(identity, {"sequence": sequence, "snapshot_digest": provenance["snapshot_digest"]})
                 self.assertEqual(snapshot["publication_id"], provenance["publication_id"])
@@ -453,11 +453,11 @@ class CatalogContractTests(unittest.TestCase):
                                         (latest["snapshot_path"], "snapshot.json"),
                                         (latest["envelope_path"], "envelope-current.json")):
                 (feed / destination).write_bytes((fixture / source).read_bytes())
-            snapshot, identity = gate.load_feed(feed, fixture / "trusted-keys.json", baseline=True)
+            snapshot, identity = gate.load_feed(feed, fixture / "trusted-keys.json")
             self.assertEqual(identity["sequence"], 15)
             (feed / latest["snapshot_path"]).write_bytes(publication.canonical_json({**snapshot, "sequence": 16}))
             with self.assertRaises(publication.PublicationError):
-                gate.load_feed(feed, fixture / "trusted-keys.json", baseline=True)
+                gate.load_feed(feed, fixture / "trusted-keys.json")
 
     def test_environment_does_not_inherit_credentials_or_directory_injection(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"GH_TOKEN": "secret", "OPENAI_API_KEY": "secret", "AGENTPLUGINS_DIRECTORY_SNAPSHOT": "/bad"}):
@@ -1637,7 +1637,7 @@ class CurrentPolicyTests(unittest.TestCase):
             with patch.object(gate, "selected", side_effect=substituted), self.assertRaisesRegex(ValueError, "source anchor"):
                 gate.canonical_inputs(args)
 
-    def test_current_expiry_still_fails_normally(self):
+    def test_signed_feed_age_never_blocks(self):
         class AfterCurrentExpiry(datetime):
             @classmethod
             def now(cls, tz=None):
@@ -1645,7 +1645,7 @@ class CurrentPolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             args = paired_arguments(Path(temporary))
             gate.canonical_inputs(args)
-            with patch.object(gate, "datetime", AfterCurrentExpiry), self.assertRaisesRegex(ValueError, "expired candidate"):
+            with patch.object(gate, "datetime", AfterCurrentExpiry):
                 gate.canonical_inputs(args)
 
     def test_direct_producer_rejects_missing_wrong_oracle_context_and_source_before_execution(self):
