@@ -4,7 +4,8 @@
 
 The community directory for [Agent Plugins 1.0](https://agent-plugins.org/specification).
 Browse portable packages, review their source and compatibility notes, then
-install one with the Universal Agent Plugins CLI.
+install one with the Universal Agent Plugins CLI. This repository holds the
+catalog and publishes the signed feeds that the CLI and the website read.
 
 ## Browse and install
 
@@ -31,8 +32,6 @@ can name several agents, but it never changes every detected client silently.
 
 [Universal Agent Plugins CLI](https://github.com/777genius/universal-agent-plugins)
 
-The CLI repository is the product home and npm facade source. Its facade installs the `agentplugins` binary; `plugin-kit-ai` remains the shared Go implementation engine during the staged rename, and the engine is not duplicated in this registry.
-
 `universal-agent-plugins` is the npm package; `agentplugins` is the installed
 command. The CLI's `upstream`, `community bridge`, `community`, and `direct source`
 labels describe where a package came from. A catalog entry is not official vendor
@@ -43,14 +42,19 @@ not by itself prove that its service, OAuth flow, or runtime tool call works.
 
 |  |  |  |
 | --- | --- | --- |
-| <img src="assets/client-icons/openai.svg" width="20" height="20" alt=""> Codex | <img src="assets/client-icons/openai.svg" width="20" height="20" alt=""> ChatGPT | <img src="assets/client-icons/cursor.svg" width="20" height="20" alt=""> Cursor |
-| <img src="assets/client-icons/github-copilot.svg" width="20" height="20" alt=""> GitHub Copilot CLI | <img src="assets/client-icons/vscode.svg" width="20" height="20" alt=""> VS Code | <img src="assets/client-icons/kiro.svg" width="20" height="20" alt=""> Kiro |
-| <img src="assets/client-icons/claude.svg" width="20" height="20" alt=""> Claude Code | <img src="assets/client-icons/gemini.svg" width="20" height="20" alt=""> Gemini CLI | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/opencode-dark.svg"><img src="assets/client-icons/opencode.svg" width="20" height="20" alt=""></picture> OpenCode |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/cline-dark.svg"><img src="assets/client-icons/cline.svg" width="20" height="20" alt=""></picture> Cline | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/windsurf-dark.svg"><img src="assets/client-icons/windsurf.svg" width="20" height="20" alt=""></picture> Windsurf |  |
+| <img src="assets/client-icons/claude.svg" width="20" height="20" alt=""> Claude Code | <img src="assets/client-icons/openai.svg" width="20" height="20" alt=""> Codex CLI | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/opencode-dark.svg"><img src="assets/client-icons/opencode.svg" width="20" height="20" alt=""></picture> OpenCode |
+| <img src="assets/client-icons/cursor.svg" width="20" height="20" alt=""> Cursor | <img src="assets/client-icons/github-copilot.svg" width="20" height="20" alt=""> GitHub Copilot CLI | <img src="assets/client-icons/gemini.svg" width="20" height="20" alt=""> Gemini CLI |
+| <img src="assets/client-icons/qoder.svg" width="20" height="20" alt=""> Qoder | <img src="assets/client-icons/pi.svg" width="20" height="20" alt=""> Pi | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/windsurf-dark.svg"><img src="assets/client-icons/windsurf.svg" width="20" height="20" alt=""></picture> Windsurf / Devin |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/kimi-dark.svg"><img src="assets/client-icons/kimi.svg" width="20" height="20" alt=""></picture> Kimi Code | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/cline-dark.svg"><img src="assets/client-icons/cline.svg" width="20" height="20" alt=""></picture> Cline | <img src="assets/client-icons/kiro.svg" width="20" height="20" alt=""> Kiro |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/grok-dark.svg"><img src="assets/client-icons/grok.svg" width="20" height="20" alt=""></picture> Grok Build | <img src="assets/client-icons/hermes.webp" width="20" height="20" alt=""> Hermes Agent | <img src="assets/client-icons/antigravity.svg" width="20" height="20" alt=""> Google Antigravity |
+| <img src="assets/client-icons/openai.svg" width="20" height="20" alt=""> ChatGPT | <img src="assets/client-icons/qwen.svg" width="20" height="20" alt=""> Qwen Code | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/goose-dark.svg"><img src="assets/client-icons/goose.svg" width="20" height="20" alt=""></picture> Goose |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/continue-dark.svg"><img src="assets/client-icons/continue.svg" width="20" height="20" alt=""></picture> Continue | <img src="assets/client-icons/amp.svg" width="20" height="20" alt=""> Amp | <img src="assets/client-icons/openclaw.svg" width="20" height="20" alt=""> OpenClaw |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/client-icons/zed-dark.svg"><img src="assets/client-icons/zed.svg" width="20" height="20" alt=""></picture> Zed |  |  |
 
 These are CLI targets, not a promise that every package works in every client.
 Compatibility is package-specific and any remaining activation or OAuth step is
-shown by the CLI.
+shown by the CLI. Scopes and setup steps per client are in the
+[CLI support matrix](https://github.com/777genius/universal-agent-plugins#supported-clients).
 
 ## What is in this directory?
 
@@ -58,8 +62,14 @@ shown by the CLI.
   permissions, and compatibility status.
 - **Discovery** contains automatically indexed public GitHub package paths. They
   are useful to explore, but are not endorsements or runtime guarantees.
+- **Upstream** packages are maintained by the originating project itself.
 - **Community bridges** package a pinned upstream commit while an upstream
-  contribution is being reviewed. The source label is always shown.
+  contribution is being reviewed.
+- **Community** packages are contributed by their publishers or other authors.
+
+Every reviewed entry is pinned to an exact source commit and file digest, and its
+source label is always shown. A pin does not cover anything a package downloads
+or calls at run time.
 
 The live catalog reports its current counts from signed Directory and Discovery
 snapshots; those counts change as feeds are published. A schema pass does not

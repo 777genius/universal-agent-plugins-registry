@@ -34,3 +34,24 @@ updates:
       - dependencies
       - security
     open-pull-requests-limit: 0
+  # Packaged MCP runtimes: one grouped security PR instead of one per lockfile.
+  - package-ecosystem: npm
+    directories:
+      - /bridges/*/overlay/*/runtime
+      - /compat/openai/plugins/*/*/runtime
+      - /plugins/*/*/runtime
+      - /registry/upstream-promotion-audit/**
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Etc/UTC
+    groups:
+      packaged-runtimes:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    labels:
+      - dependencies
+      - security
+    open-pull-requests-limit: 0

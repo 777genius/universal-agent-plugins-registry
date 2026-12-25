@@ -20,3 +20,7 @@ on 2026-08-31.
 The OpenAI and GitHub Copilot marks are placed on neutral light tiles. The
 OpenCode, Cline, and Windsurf dark variants only switch the fill to white. Logo
 geometry is unchanged.
+
+Copied unchanged from the client icons of the
+[CLI repository](https://github.com/777genius/universal-agent-plugins/tree/main/landing/public/client-icons)
+(dark variants from its `assets/client-icons`): `amp.svg`, `antigravity.svg`, `cline-dark.svg`, `continue-dark.svg`, `continue.svg`, `goose-dark.svg`, `goose.svg`, `grok-dark.svg`, `grok.svg`, `hermes.webp`, `kimi-dark.svg`, `kimi.svg`, `openclaw.svg`, `opencode-dark.svg`, `pi.svg`, `qoder.svg`, `qwen.svg`, `windsurf-dark.svg`, `zed-dark.svg`, `zed.svg`.
