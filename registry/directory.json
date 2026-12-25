@@ -728,6 +728,35 @@
     },
     {
       "schema_version": 1,
+      "id": "martllm",
+      "display_name": "MartLLM",
+      "description": "Generate and edit images, video, music and speech, and price any request before sending it, across 1,400+ models on one API.",
+      "manifest_name": "martllm",
+      "aliases": [
+        "martllm"
+      ],
+      "reserved_aliases": [
+        "martllm"
+      ],
+      "categories": [
+        "agent-plugins",
+        "image-generation",
+        "media-generation",
+        "model-prices",
+        "text-to-speech",
+        "video-generation"
+      ],
+      "minimum_capabilities": {
+        "skills": "required",
+        "mcp": "required"
+      },
+      "default_distribution": "al-global-org/martllm",
+      "distributions": [
+        "al-global-org/martllm"
+      ]
+    },
+    {
+      "schema_version": 1,
       "id": "neon",
       "display_name": "Neon",
       "description": "Community package for the official Neon hosted MCP plugin for database, branch, and project workflows through Neon's remote MCP server.",
@@ -8606,6 +8635,149 @@
             {
               "client": "qoder",
               "authentication": "required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            }
+          ],
+          "current_evidence": []
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "al-global-org/martllm",
+      "product_id": "martllm",
+      "kind": "community",
+      "status": "active",
+      "packager": "al-global-org",
+      "releases": [
+        {
+          "sequence": 1,
+          "package_version": "1.2.3",
+          "manifest_name": "martllm",
+          "agent_plugins_schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          "package_source": {
+            "repository": "AL-Global-Org/martllm-claude-plugin",
+            "revision": "920f73b9623dbeed1d41c8ab2be2eafbe55635f7",
+            "path": "agent-plugins/martllm"
+          },
+          "tree_digest_algorithm": "agentplugins-tree-sha256-v1",
+          "tree_digest": "sha256:a9e782ae5b1c0e0e9f802fadf908a8fa2f8e3345114e4c81f75e37f9b2daacec",
+          "manifest_digest": "sha256:3fb3761cd83a23ce67040dd6df53ee3036d14f7b508a1d63d5ce2370054e9cc1",
+          "components": [
+            "mcp",
+            "skills"
+          ],
+          "published_at": "2026-12-25T11:40:00Z"
+        }
+      ],
+      "release_policies": [
+        {
+          "release_sequence": 1,
+          "status": "active",
+          "minimum_installer_version": "0.1.26",
+          "targets": [
+            {
+              "client": "codex",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "cursor",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "copilot",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "vscode",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "prepared"
+            },
+            {
+              "client": "kiro",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "claude",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "gemini",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "opencode",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "cline",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "windsurf",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "prepared"
+            },
+            {
+              "client": "grok",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "kimi",
+              "authentication": "not_required",
+              "scopes": [
+                "user"
+              ],
+              "delivery": "managed"
+            },
+            {
+              "client": "qoder",
+              "authentication": "not_required",
               "scopes": [
                 "user"
               ],
