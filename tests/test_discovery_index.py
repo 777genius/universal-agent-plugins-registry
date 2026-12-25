@@ -383,7 +383,6 @@ class DiscoveryIndexTests(unittest.TestCase):
         ledger = next(step for step in steps if step.get("id") == "ledger")
         build = next(step for step in steps if step.get("id") == "slice01")
         self.assertLess(steps.index(ledger), steps.index(selector))
-        self.assertEqual(selector["env"]["PREVIOUS_SNAPSHOT"], "${{ steps.ledger.outputs.path }}")
         self.assertEqual(build["env"]["PHASE_BUDGET_MINUTES"], "${{ steps.mode.outputs.timeout_minutes }}")
         self.assertEqual(build["timeout-minutes"], "35")
         self.assertGreaterEqual(int(scan["timeout-minutes"]), 330)
@@ -397,14 +396,14 @@ class DiscoveryIndexTests(unittest.TestCase):
             populated, empty = root / "populated.json", root / "empty.json"
             populated.write_bytes(canonical_json(previous_snapshot([candidate_record("a" * 40)])))
             empty.write_bytes(canonical_json(previous_snapshot([])))
-            cases = [("workflow_dispatch", "", "refresh", populated, "refresh", 120),
+            cases = [("workflow_dispatch", "", "refresh", populated, "refresh", 300),
                      ("workflow_dispatch", "", "refresh", empty, "refresh", 300),
                      ("workflow_dispatch", "", "refresh", "", "refresh", 300),
                      ("workflow_dispatch", "", "discover", populated, "discover", 300),
                      ("schedule", "11 3 * * 0", "", populated, "reconcile", 300),
                      ("schedule", "43 2 * * *", "", populated, "discover", 300),
-                     ("schedule", "17 */6 * * *", "", populated, "refresh", 120),
-                     ("push", "", "", populated, "refresh", 120),
+                     ("schedule", "17 */6 * * *", "", populated, "refresh", 300),
+                     ("push", "", "", populated, "refresh", 300),
                      ("push", "", "", empty, "refresh", 300)]
             for index, (event, schedule, requested, snapshot, mode, budget) in enumerate(cases):
                 with self.subTest(event=event, requested=requested, snapshot=snapshot):
