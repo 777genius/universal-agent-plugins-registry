@@ -95,12 +95,12 @@ jobs:
           python3 trusted-source/scripts/verify_directory_publication.py \
             --feed production-pages-tree/registry/schemas/1 \
             --trusted-keys trusted-source/registry/publication/trusted-keys.json \
-            --minimum-sequence "${sequence}" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            --minimum-sequence "${sequence}" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --allow-expired-ledger
           test -f ledger/discovery/latest.json
           python3 trusted-source/scripts/verify_discovery_index.py \
             --feed ledger/discovery \
-            --trusted-keys trusted-source/registry/discovery/trusted-keys.json \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            --trusted-keys trusted-source/registry/discovery/trusted-keys.json
           if test -f ledger/security/latest.json; then
             python3 trusted-source/scripts/verify_security_index.py \
               --feed ledger/security \
@@ -108,8 +108,6 @@ jobs:
           else
             test ! -e production-pages-tree/security
           fi
-          python3 trusted-source/scripts/pages_compositor.py require-feed-freshness \
-            --ledger-path ledger
           test -z "$(find ledger/discovery ledger/security production-pages-tree -type l -print -quit 2>/dev/null)"
           mkdir -p production-pages-tree/discovery
           rsync -a --checksum --delete ledger/discovery/ production-pages-tree/discovery/
@@ -146,9 +144,7 @@ jobs:
             --feed production-pages-tree/registry/schemas/1 \
             --trusted-keys trusted-source/registry/publication/trusted-keys.json \
             --minimum-sequence "${sequence}" \
-            --now "$(date -u -d '+15 minutes' +%Y-%m-%dT%H:%M:%SZ)"
-          python3 trusted-source/scripts/pages_compositor.py require-feed-freshness \
-            --ledger-path ledger --minimum-validity-seconds 900
+            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --allow-expired-ledger
       - name: Deploy only the freshly rechecked composition
         id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0

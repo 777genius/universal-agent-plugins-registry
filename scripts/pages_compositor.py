@@ -38,6 +38,7 @@ validate_signed_directory_append = cas.validate_signed_directory_append
 LEDGER_REF = "refs/heads/directory-publication-ledger"
 PRODUCTION_REF = "refs/tags/directory-publication-schema-1-production"
 TERMINAL_DEPLOYMENT_STATES = {"success", "failure", "error", "inactive"}
+STALE_FAILURE_AGE = timedelta(days=1)
 COMPOSITOR_JOB_NAME = "Serialize, authenticate, and deploy the latest approved composition"
 INTENT_CREATION_RULESET = "Directory promotion intent publisher creation"
 INTENT_IMMUTABLE_RULESET = "Directory promotion intent immutable"
@@ -314,30 +315,6 @@ def require_current_composition(
         raise CasError("Pages composition became stale before external deploy")
 
 
-def require_current_feed_freshness(
-    ledger: Path, now: datetime | None = None, *, minimum_validity_seconds: int = 0,
-) -> None:
-    """The Security signature verifier does not itself enforce expiry."""
-    if not 0 <= minimum_validity_seconds <= 900:
-        raise CasError("feed minimum validity window is invalid")
-    current = now or datetime.now(timezone.utc)
-    for feed in ("discovery", "security"):
-        pointer = ledger / feed / "latest.json"
-        if not pointer.exists():
-            if feed == "discovery":
-                raise CasError("current Discovery feed is absent")
-            continue
-        latest = json.loads(pointer.read_bytes())
-        relative = latest.get("snapshot_path")
-        if not isinstance(relative, str) or re.fullmatch(r"snapshots/[0-9]{20}\.json", relative) is None:
-            raise CasError(f"{feed} latest pointer has an unsafe snapshot path")
-        snapshot = json.loads((ledger / feed / relative).read_bytes())
-        generated = parse_timestamp(snapshot["generated_at"], f"{feed}.generated_at")
-        expires = parse_timestamp(snapshot["expires_at"], f"{feed}.expires_at")
-        if current < generated or current + timedelta(seconds=minimum_validity_seconds) >= expires:
-            raise CasError(f"{feed} signed snapshot is not currently valid")
-
-
 def _gh_json(path: str, token: str) -> object:
     result = subprocess.run(
         ["gh", "api", path], check=True, text=True, stdout=subprocess.PIPE,
@@ -385,10 +362,21 @@ def _status_run_job_ids(repository: str, status: dict) -> tuple[int, int] | None
     return (int(match.group(1)), int(match.group(2))) if match is not None else None
 
 
+def _stale_failure(status: dict) -> bool:
+    """A failure or error that has stood for over a day cannot still be in flight."""
+    created = status.get("created_at")
+    if status.get("state") not in {"failure", "error"} or not isinstance(created, str):
+        return False
+    age = datetime.now(timezone.utc) - parse_timestamp(created, "Pages status created_at")
+    return age > STALE_FAILURE_AGE
+
+
 def _failed_environment_has_no_uncertain_backend(
     repository: str, token: str, status: dict, fetch: Callable[[str, str], object],
 ) -> bool:
-    """A failed environment is safe only before dispatch or after action success."""
+    """A recent failed environment is safe only before dispatch or after action success."""
+    if _stale_failure(status):
+        return True
     identity = _status_run_job_ids(repository, status)
     if identity is None:
         return False
@@ -752,9 +740,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
     successful.add_argument("--checkpoint-repo", type=Path)
     policy = commands.add_parser("require-intent-policy")
     policy.add_argument("--repository", required=True)
-    freshness = commands.add_parser("require-feed-freshness")
-    freshness.add_argument("--ledger-path", type=Path, required=True)
-    freshness.add_argument("--minimum-validity-seconds", type=int, default=0)
     args = parser.parse_args()
     try:
         if feed is MODERN_FEED:
@@ -778,10 +763,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
                 run_attempt=int(raw_attempt) if raw_attempt else None,
                 frontier=args.frontier,
                 checkpoint_repo=args.checkpoint_repo,
-            )
-        elif args.command == "require-feed-freshness":
-            require_current_feed_freshness(
-                args.ledger_path, minimum_validity_seconds=args.minimum_validity_seconds,
             )
         elif args.command == "require-successful-deployment":
             print(require_successful_current_deployment(

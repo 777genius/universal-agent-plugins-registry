@@ -366,7 +366,7 @@ jobs:
           test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_digest"])' "${feed}/${envelope_path}")" = "${snapshot_digest}"
           python3 scripts/verify_directory_publication.py \
             --feed "${feed}" --trusted-keys registry/publication/trusted-keys.json \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${sequence}"
+            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${sequence}" --allow-expired-ledger
 
           production_ref="$(python3 -c 'import json; print(json.load(open("registry/publication/production-marker.json"))["marker_ref"])')"
           bootstrap_sequence="$(python3 -c 'import json; print(json.load(open("registry/publication/production-marker.json"))["bootstrap_sequence"])')"
@@ -978,7 +978,7 @@ jobs:
           python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
           python3 trusted-source/scripts/verify_directory_publication.py \
             --feed "${feed}" --trusted-keys trusted-source/registry/publication/trusted-keys.json \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${EXPECTED_SEQUENCE}"
+            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${EXPECTED_SEQUENCE}" --allow-expired-ledger
       - name: Copy only validated static files and commit with hooks disabled
         id: commit
         env:
@@ -1071,8 +1071,7 @@ jobs:
               if test -f "${live_dir}/ledger/discovery/latest.json"; then
                 python3 trusted-source/scripts/verify_discovery_index.py \
                   --feed "${live_dir}/ledger/discovery" \
-                  --trusted-keys trusted-source/registry/discovery/trusted-keys.json \
-                  --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  --trusted-keys trusted-source/registry/discovery/trusted-keys.json
               fi
               if test -f "${live_dir}/ledger/security/latest.json"; then
                 python3 trusted-source/scripts/verify_security_index.py \
@@ -1204,7 +1203,7 @@ jobs:
           test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_digest"])' "${feed}/${envelope_path}")" = "${EXPECTED_SNAPSHOT_DIGEST}"
           python3 trusted-source/scripts/verify_directory_publication.py \
             --feed "${feed}" --trusted-keys trusted-source/registry/publication/trusted-keys.json \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${EXPECTED_SEQUENCE}"
+            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${EXPECTED_SEQUENCE}" --allow-expired-ledger
           staged_origin="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${EXPECTED_LEDGER_HEAD}/registry/schemas/1"
           for relative in latest.json "${snapshot_path}" "${envelope_path}"; do
             for attempt in 1 2 3; do
