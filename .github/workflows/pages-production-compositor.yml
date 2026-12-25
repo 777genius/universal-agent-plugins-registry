@@ -108,13 +108,12 @@ jobs:
             test ! -e production-pages-tree/security
           fi
           test -z "$(find ledger/discovery ledger/security production-pages-tree -type l -print -quit 2>/dev/null)"
-          mkdir -p production-pages-tree/discovery
-          rsync -a --checksum --delete ledger/discovery/ production-pages-tree/discovery/
-          diff -qr ledger/discovery production-pages-tree/discovery
+          # The ledger keeps every sequence; Pages serves only the newest ones.
+          python3 trusted-source/scripts/pages_compositor.py copy-recent-feed \
+            --source ledger/discovery --target production-pages-tree/discovery
           if test -f ledger/security/latest.json; then
-            mkdir -p production-pages-tree/security
-            rsync -a --checksum --delete ledger/security/ production-pages-tree/security/
-            diff -qr ledger/security production-pages-tree/security
+            python3 trusted-source/scripts/pages_compositor.py copy-recent-feed \
+              --source ledger/security --target production-pages-tree/security
           fi
           test -z "$(git -C production-pages-tree diff --name-only -- . ':!discovery' ':!security')"
           test -z "$(git -C production-pages-tree ls-files --others --exclude-standard | awk '$0 !~ /^(discovery|security)\//')"

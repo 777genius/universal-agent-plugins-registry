@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,44 @@ class PagesCompositorTests(unittest.TestCase):
         git(self.repo, "push", "-q", "origin", f"{commit}:{pages.LEDGER_REF}")
         git(self.repo, "push", "-q", "origin", f"{commit}:refs/tags/discovery-index-sequence-{sequence:020d}")
         return commit
+
+    def test_deployed_feed_keeps_newest_sequences_and_ledger_keeps_all(self) -> None:
+        source, target = Path(self.temporary.name) / "ledger-feed", Path(self.temporary.name) / "pages-feed"
+        for sequence in range(1, 14):
+            stem = f"{sequence:020d}"
+            for name in (f"snapshots/{stem}.json", f"snapshots/{stem}.envelope.json", f"search/{stem}.json"):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_text(name)
+
+        def point_latest_at(sequence: int) -> None:
+            stem = f"{sequence:020d}"
+            (source / "latest.json").write_text(json.dumps({
+                "sequence": sequence, "snapshot_path": f"snapshots/{stem}.json",
+                "envelope_path": f"snapshots/{stem}.envelope.json", "search_path": f"search/{stem}.json",
+            }))
+
+        (target / "snapshots").mkdir(parents=True)
+        (target / "snapshots/stale.json").write_text("stale")
+        point_latest_at(13)
+        # Same size and mtime must not keep an outdated deployed pointer.
+        latest = (source / "latest.json").read_bytes()
+        (target / "latest.json").write_bytes(latest.replace(b"13", b"12"))
+        for root in (source, target):
+            os.utime(root / "latest.json", (1_700_000_000, 1_700_000_000))
+        before = {path for path in source.rglob("*") if path.is_file()}
+        pages.copy_recent_feed(source, target)
+        deployed = {path.relative_to(target) for path in target.rglob("*") if path.is_file()}
+        self.assertEqual(deployed, {Path("latest.json")} | {
+            Path(name) for sequence in range(4, 14) for name in (
+                f"snapshots/{sequence:020d}.json", f"snapshots/{sequence:020d}.envelope.json",
+                f"search/{sequence:020d}.json")
+        })
+        for path in deployed:
+            self.assertEqual((target / path).read_bytes(), (source / path).read_bytes())
+        self.assertEqual({path for path in source.rglob("*") if path.is_file()}, before)
+        point_latest_at(3)
+        with self.assertRaisesRegex(cas.CasError, "outside the deployed sequences"):
+            pages.copy_recent_feed(source, target)
 
     def test_queued_compositor_reselects_latest_intent_and_feed_after_lock(self) -> None:
         original = pages.select_composition(self.repo, "origin", self.contract)
