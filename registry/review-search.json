@@ -90,10 +90,6 @@
       "text": "marketing kit plan campaigns using notion content, hubspot crm context and playwright landing-page checks. uap installs the three integrations as dependencies; account sign-in remains separate. marketing-kit campaigns content crm marketing"
     },
     {
-      "product_id": "martllm",
-      "text": "martllm generate and edit images, video, music and speech, and price any request before sending it, across 1,400+ models on one api. martllm agent-plugins image-generation media-generation model-prices text-to-speech video-generation"
-    },
-    {
       "product_id": "neon",
       "text": "neon community package for the official neon hosted mcp plugin for database, branch, and project workflows through neon's remote mcp server. neon agent-plugins ai-agents database mcp neon plugins postgres"
     },
