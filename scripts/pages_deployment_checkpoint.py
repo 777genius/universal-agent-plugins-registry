@@ -403,29 +403,33 @@ def _terminal_receipt(repository: str, token: str, deployment: dict,
                     and prior_proof["status_id"] < sid):
                 evidence = dict(prior_proof)
     elif state in {"failure", "error"}:
-        identity = pages._status_run_job_ids(repository, latest)
-        if identity:
-            run_id, job_id = identity
-            job = fetch(f"repos/{repository}/actions/jobs/{job_id}", token)
-            if isinstance(job, dict) and job.get("id") == job_id and job.get("run_id") == run_id:
-                job_steps = job.get("steps")
-                steps = ([s for s in job_steps if isinstance(s, dict) and s.get("name") in {
-                    "Deploy exact ledger tree", "Deploy only the freshly rechecked composition"}]
-                    if isinstance(job_steps, list) else [])
-                if len(steps) == 1 and steps[0].get("status") == "completed" and steps[0].get("conclusion") in {"success", "skipped"}:
-                    evidence = {"kind": "action_step", "run_id": run_id, "job_id": job_id,
-                                "step_name": steps[0]["name"], "status": "completed",
-                                "conclusion": steps[0]["conclusion"]}
-        if evidence is None and pages._backend_cancelled_for_unique_sha(repository, token, deployment, fetch):
-            evidence = {"kind": "backend_cancelled", "deployment_sha": sha,
-                        "backend_status": "deployment_cancelled", "unique_deployment_id": deployment_id}
-        if evidence is None:
-            identity = pages._cancelled_unstarted_pages_job(repository, token, deployment, latest, fetch)
+        try:
+            identity = pages._status_run_job_ids(repository, latest)
             if identity:
                 run_id, job_id = identity
-                evidence = {"kind": "cancelled_before_runner", "run_id": run_id, "job_id": job_id,
-                            "deployment_sha": sha, "backend_status": "deployment_cancelled",
-                            "runner_id": 0, "step_count": 0, "job_conclusion": "cancelled"}
+                job = fetch(f"repos/{repository}/actions/jobs/{job_id}", token)
+                if isinstance(job, dict) and job.get("id") == job_id and job.get("run_id") == run_id:
+                    job_steps = job.get("steps")
+                    steps = ([s for s in job_steps if isinstance(s, dict) and s.get("name") in {
+                        "Deploy exact ledger tree", "Deploy only the freshly rechecked composition"}]
+                        if isinstance(job_steps, list) else [])
+                    if len(steps) == 1 and steps[0].get("status") == "completed" and steps[0].get("conclusion") in {"success", "skipped"}:
+                        evidence = {"kind": "action_step", "run_id": run_id, "job_id": job_id,
+                                    "step_name": steps[0]["name"], "status": "completed",
+                                    "conclusion": steps[0]["conclusion"]}
+            if evidence is None and pages._backend_cancelled_for_unique_sha(repository, token, deployment, fetch):
+                evidence = {"kind": "backend_cancelled", "deployment_sha": sha,
+                            "backend_status": "deployment_cancelled", "unique_deployment_id": deployment_id}
+            if evidence is None:
+                identity = pages._cancelled_unstarted_pages_job(repository, token, deployment, latest, fetch)
+                if identity:
+                    run_id, job_id = identity
+                    evidence = {"kind": "cancelled_before_runner", "run_id": run_id, "job_id": job_id,
+                                "deployment_sha": sha, "backend_status": "deployment_cancelled",
+                                "runner_id": 0, "step_count": 0, "job_conclusion": "cancelled"}
+        except subprocess.CalledProcessError:
+            if not pages._stale_failure(latest):
+                raise
         if evidence is None and pages._stale_failure(latest):
             evidence = {"kind": "stale_failure", "status_created_at": latest["created_at"]}
     if evidence is None:
