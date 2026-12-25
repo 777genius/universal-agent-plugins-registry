@@ -170,6 +170,18 @@ class PagesCompositorTests(unittest.TestCase):
         self.assertEqual(selected.production_marker, site_three)
         self.assertIsNone(selected.intent_ref)
 
+    def test_publication_without_an_intent_is_selected_by_its_production_marker(self) -> None:
+        """publish_directory.py moves ledger, sequence tag and marker, and writes no intent."""
+        _signed_two, site_two = self.add_intent(self.bootstrap, 2)
+        signed, site = self.directory_pair(self.feed_append(site_two, 1), 3)
+        git(self.repo, "push", "-q", "--atomic", "--force", "origin", f"{site}:{pages.LEDGER_REF}",
+            f"{signed}:refs/tags/directory-publication-schema-1-sequence-{3:020d}", f"{site}:{pages.PRODUCTION_REF}")
+        head = self.feed_append(site, 2)
+        selected = pages.select_composition(self.repo, "origin", self.contract)
+        self.assertEqual((selected.ledger_head, selected.sequence, selected.intent_ref), (head, 3, None))
+        # Equal commits also skip the compositor's own marker job.
+        self.assertEqual((selected.directory_commit, selected.production_marker), (site, site))
+
     def test_older_intent_created_after_newer_never_supersedes_it(self) -> None:
         signed_two, site_two = self.directory_pair(self.bootstrap, 2)
         signed_three, site_three = self.directory_pair(site_two, 3)

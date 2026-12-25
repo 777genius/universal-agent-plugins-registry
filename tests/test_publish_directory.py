@@ -144,19 +144,47 @@ class PublishDirectoryTests(unittest.TestCase):
             **before, LEDGER: result.materialized, PRODUCTION: result.materialized, TAG.format(sequence): result.signed,
         })
 
-    def test_builder_predicts_the_exact_bytes_that_the_signer_signs(self) -> None:
-        candidate, output = self.root / "candidate.json", self.root / "snapshot.json"
-        digest = self.candidate(candidate, "run-2")
-        arguments = [
+    def build(self, publication_id: str, now: str, *arguments: str, digest: str | None = None) -> tuple[dict[str, str], Path]:
+        """Run the unsigned builder on the ledger, whose sequence 1 expires on 2026-09-19."""
+        candidate, output = self.root / "candidate.json", self.root / f"{publication_id}-{now[:10]}.json"
+        digest = digest or self.candidate(candidate, publication_id)
+        printed = subprocess.run([
             sys.executable, str(SCRIPTS / "directory_snapshot.py"), "--candidate", str(candidate),
             "--candidate-digest", digest, "--trusted-keys", str(KEYS), "--ledger", str(self.ledger),
             "--ledger-seed-commit", self.seed, "--ledger-sequence-floor", "1",
-            "--now", "2026-08-27T00:00:00Z", "--output", str(output),
-        ]
-        printed = subprocess.run(arguments, check=True, capture_output=True, text=True).stdout.strip()
+            "--now", now, "--output", str(output), *arguments,
+        ], check=True, capture_output=True, text=True).stdout
+        return dict(line.split("=") for line in printed.splitlines()), output
+
+    def test_builder_predicts_the_exact_bytes_that_the_signer_signs(self) -> None:
+        printed, output = self.build("run-2", "2026-08-27T00:00:00Z", "--force")
         signed = self.signed_snapshot()
         self.assertEqual(output.read_bytes(), signed.read_bytes())
-        self.assertEqual(printed, publication.sha256_digest(signed.read_bytes()))
+        self.assertEqual(printed, {
+            "publish": "true", "renewal": "false", "snapshot_digest": publication.sha256_digest(signed.read_bytes()),
+        })
+
+    def test_unchanged_content_is_published_only_as_a_timely_renewal(self) -> None:
+        for publication_id, now, expected in (
+            ("run-2", "2026-08-27T00:00:00Z", {"publish": "false"}),  # First weekly run: 23 days left.
+            ("run-2", "2026-09-03T00:00:00Z", {"publish": "true", "renewal": "true"}),  # Second: 16 days left.
+            ("run-2", "2026-09-25T00:00:00Z", {"publish": "true", "renewal": "true"}),  # Even after expiry.
+            ("run-1", "2026-09-03T00:00:00Z", {"publish": "false"}),  # Rerun of the run that published sequence 1.
+        ):
+            with self.subTest(publication_id=publication_id, now=now):
+                printed, output = self.build(publication_id, now)
+                printed.pop("snapshot_digest", None)
+                self.assertEqual(printed, expected)
+                self.assertEqual(output.exists(), expected["publish"] == "true")
+
+    def test_changed_content_is_published_immediately_and_is_not_a_renewal(self) -> None:
+        candidate = self.root / "candidate.json"
+        self.candidate(candidate, "run-2")
+        value = json.loads(candidate.read_bytes())
+        value["products"][0]["description"] += " Changed."
+        candidate.write_bytes(publication.canonical_json(value))
+        printed, _output = self.build("run-2", "2026-08-21T00:00:00Z", digest=publication.candidate_digest(candidate.read_bytes()))
+        self.assertEqual((printed["publish"], printed["renewal"]), ("true", "false"))
 
     def test_one_push_moves_exactly_three_refs_and_a_rerun_changes_nothing(self) -> None:
         self.assertEqual(publish_directory.ledger_state(self.ledger), {
@@ -271,24 +299,80 @@ class PublishDirectoryTests(unittest.TestCase):
             publish_directory.ledger_state(self.ledger)
 
 
-class DryRunWorkflowTests(unittest.TestCase):
-    def test_dry_run_cannot_publish_or_displace_a_publication(self) -> None:
-        workflows = ROOT / ".github/workflows"
-        text = (workflows / "directory-publication-dry-run.yml").read_text()
-        workflow = yaml.load(text, Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertNotRegex(text, r"\$\{\{[^}]*\b(secrets|vars|github\.token)\b")
-        for name, job in workflow["jobs"].items():
-            with self.subTest(job=name):
-                self.assertFalse({"environment", "permissions", "secrets", "uses", "concurrency"} & set(job))
-                commands = "\n".join(step.get("run", "") for step in job["steps"])
-                self.assertEqual("pnpm" in commands, name == "build_site")
-                if name == "publish":
-                    self.assertNotRegex(commands, r"\bpip\b")
-        group = workflow["concurrency"]["group"]
-        others = [path for path in workflows.glob("*.yml") if path.name != "directory-publication-dry-run.yml"]
-        self.assertFalse([path.name for path in others if re.search(rf"group: {group}\b", path.read_text())])
+class PublicationWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = (ROOT / ".github/workflows/directory-publication.yml").read_text()
+        cls.workflow = yaml.load(cls.text, Loader=yaml.BaseLoader)
+        cls.jobs = cls.workflow["jobs"]
+
+    def test_the_flow_has_four_ordered_jobs_and_no_retired_mode(self) -> None:
+        self.assertEqual(set(self.workflow["on"]), {"push", "schedule", "workflow_dispatch"})
+        self.assertEqual(set(self.workflow["on"]["workflow_dispatch"]["inputs"]), {"force"})
+        self.assertEqual({name: job.get("needs") for name, job in self.jobs.items()}, {
+            "prepare": None, "build_site": "prepare", "publish": ["prepare", "build_site"],
+            "deploy": ["prepare", "publish"], "keepalive": None,
+        })
+        # A skipped build_site also skips publish, which keeps its implicit success().
+        self.assertEqual(self.jobs["build_site"]["if"], "needs.prepare.outputs.publish == 'true'")
+        self.assertNotIn("if", self.jobs["publish"])
+        for name in ("prepare", "keepalive"):
+            self.assertIn("github.ref == 'refs/heads/main'", self.jobs[name]["if"])
+        self.assertEqual(
+            self.jobs["deploy"]["if"],
+            "${{ !cancelled() && (needs.publish.result == 'success' || needs.prepare.outputs.publish == 'false') }}",
+        )
+
+    def test_only_publish_reads_secrets_and_each_secret_reaches_one_step(self) -> None:
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual([name for name, job in self.jobs.items() if "environment" in job], ["publish"])
+        self.assertEqual(self.jobs["publish"]["environment"], "directory-publication")
+        holders = {
+            secret: [(name, step.get("name")) for name, job in self.jobs.items() for step in job.get("steps", []) if secret in json.dumps(step)]
+            for secret in re.findall(r"\bsecrets\.\w+", self.text)
+        }
+        token = ("publish", "Acquire dedicated publisher token")
+        self.assertEqual(holders, {
+            "secrets.DIRECTORY_ED25519_PRIVATE_KEY": [("publish", "Sign the prepared candidate")],
+            "secrets.DIRECTORY_PUBLISHER_APP_ID": [token],
+            "secrets.DIRECTORY_PUBLISHER_APP_PRIVATE_KEY": [token],
+        })
+        self.assertEqual({name: job["permissions"] for name, job in self.jobs.items() if "permissions" in job}, {
+            "deploy": {"actions": "read", "contents": "read", "deployments": "read", "pages": "write", "id-token": "write"},
+            "keepalive": {"actions": "write"},
+        })
+        for name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    self.assertEqual(step["with"]["persist-credentials"], "false", name)
+
+    def test_the_token_is_minted_after_the_gate_and_used_only_by_the_last_step(self) -> None:
+        steps = self.jobs["publish"]["steps"]
+        self.assertEqual([step["name"] for step in steps[-5:]], [
+            "Sign the prepared candidate", "Assemble the signed and materialized commits",
+            "Gate with the released CLI as an unprivileged user", "Acquire dedicated publisher token",
+            "Move the ledger, sequence tag and production tag together",
+        ])
+        self.assertEqual(steps[-2]["with"]["permission-contents"], "write")
+        self.assertEqual([step["name"] for step in steps if "steps.publisher" in json.dumps(step)], [steps[-1]["name"]])
+        for job in self.jobs.values():
+            for step in job.get("steps", []):
+                self.assertNotRegex(step.get("run", ""), r"\bgit\b[^\n]* push\b")
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_npm_output_supplies_only_the_site_archive(self) -> None:
+        for name, job in self.jobs.items():
+            self.assertEqual("pnpm" in json.dumps(job), name == "build_site", name)
+        # Everything that names or authenticates the snapshot comes from prepare.
+        self.assertEqual(
+            set(re.findall(r"needs\.build_site\.\w+(?:\.\w+)?", self.text)), {"needs.build_site.outputs.site_digest"},
+        )
+        commands = "\n".join(step.get("run", "") for step in self.jobs["publish"]["steps"])
+        self.assertIn('merge-base --is-ancestor "${SOURCE_COMMIT}" FETCH_HEAD', commands)
+
+    def test_keepalive_leaves_manually_disabled_workflows_alone(self) -> None:
+        command = self.jobs["keepalive"]["steps"][0]["run"]
+        self.assertIn('select(.state == "active" or .state == "disabled_inactivity")', command)
 
 
 if __name__ == "__main__":

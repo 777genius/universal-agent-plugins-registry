@@ -9,7 +9,7 @@ import copy
 import os
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -132,6 +132,36 @@ def assign_release_publication_times(
                     f"published release {identity} timestamp changed in candidate",
                 )
     return assigned
+
+
+def build_snapshot(
+    candidate: dict[str, object], previous: dict[str, object] | None,
+    historical_evidence: dict[str, dict[str, object]], now: datetime,
+    *, feed: DirectoryFeedContract = LEGACY_FEED, validate_schema: bool = False,
+) -> bytes:
+    """Return the canonical bytes that succeed the current publication."""
+    sequence = next_public_sequence(None if previous is None else previous["sequence"])  # type: ignore[arg-type]
+    distributions = assign_release_publication_times(
+        candidate["distributions"], previous, format_timestamp(now),  # type: ignore[arg-type]
+    )
+    snapshot = {
+        "snapshot_schema_version": candidate["snapshot_schema_version"],
+        "sequence": sequence,
+        "publication_id": candidate["publication_id"],
+        "source_commit": candidate["source_commit"],
+        "generated_at": format_timestamp(now),
+        "expires_at": format_timestamp(now + timedelta(days=candidate["lifetime_days"])),  # type: ignore[arg-type]
+        "products": candidate["products"],
+        "distributions": distributions,
+        "evidence": snapshot_evidence_for_sequence(
+            candidate["evidence"], distributions, sequence, feed=feed,  # type: ignore[arg-type]
+        ),
+        "revocations": candidate["revocations"],
+    }
+    validate_snapshot_semantics(snapshot, previous, historical_evidence, validate_schema=validate_schema, feed=feed)
+    body = canonical_json(snapshot)
+    require(len(body) <= MAX_SNAPSHOT_BYTES, "generated snapshot exceeds response size contract")
+    return body
 
 
 def validate_bound_candidate(candidate: dict[str, object], *, feed: DirectoryFeedContract = LEGACY_FEED) -> None:
@@ -285,25 +315,8 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
             require(int(candidate["publication_id"]) > int(previous["publication_id"]), "publication run ID is older than current latest")
         require(not args.initialize_ledger or previous is None, "initialization rerun publication ID differs from the original sequence 1 publication")
 
+        snapshot_body = build_snapshot(candidate, previous, historical_evidence, now, feed=feed)
         sequence = next_public_sequence(None if previous is None else previous["sequence"])
-        snapshot = {
-            "snapshot_schema_version": candidate["snapshot_schema_version"],
-            "sequence": sequence,
-            "publication_id": candidate["publication_id"],
-            "source_commit": candidate["source_commit"],
-            "generated_at": format_timestamp(now),
-            "expires_at": format_timestamp(now + timedelta(days=candidate["lifetime_days"])),
-            "products": candidate["products"],
-            "distributions": distributions,
-            "evidence": snapshot_evidence_for_sequence(
-                candidate["evidence"], distributions, sequence,  # type: ignore[arg-type]
-                feed=feed,
-            ),
-            "revocations": candidate["revocations"],
-        }
-        validate_snapshot_semantics(snapshot, previous, historical_evidence, validate_schema=False, feed=feed)
-        snapshot_body = canonical_json(snapshot)
-        require(len(snapshot_body) <= MAX_SNAPSHOT_BYTES, "generated snapshot exceeds response size contract")
         snapshot_digest = sha256_digest(snapshot_body)
         signature = ed25519_sign(private_key, signature_message(snapshot_body))
         envelope = {

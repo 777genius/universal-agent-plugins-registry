@@ -221,8 +221,12 @@ def https_feed(feed: Path, scratch: Path) -> Iterator[tuple[str, Path]]:
         server.server_close()
 
 
-def gate(feed: Path, cli: Path, cli_digest: str, cli_version: str, user: str) -> None:
-    """Make a released CLI, running as a throwaway user, resolve the exact feed."""
+def gate(feed: Path, cli: Path, cli_digest: str, cli_version: str, user: str, renewal: bool = False) -> None:
+    """Make a released CLI, running as a throwaway user, resolve the exact feed.
+
+    A renewal repeats published content, so it does not wait for the upstream
+    package that the dry-run install downloads.
+    """
     require("sha256:" + hashlib.sha256(cli.read_bytes()).hexdigest() == cli_digest, "released CLI digest mismatch")
     latest, body, _envelope = read_feed(feed)
     as_user = ["sudo", "-n", "-u", user, "--"]
@@ -259,7 +263,8 @@ def gate(feed: Path, cli: Path, cli_digest: str, cli_version: str, user: str) ->
             try:
                 require(run("version").strip() == f"agentplugins {cli_version}", "released CLI reports another version")
                 search = json.loads(run("search", GATE_PRODUCT, "--format", "json"))
-                add = json.loads(run("add", GATE_PRODUCT, "--dry-run", "--target", "cursor", "--format", "json"))
+                add = None if renewal else json.loads(
+                    run("add", GATE_PRODUCT, "--dry-run", "--target", "cursor", "--format", "json"))
             finally:
                 subprocess.run([*as_user, "rm", "-rf", str(home)], check=False, cwd="/")
     parity.verify(json.loads(body), search, add, sequence=latest["sequence"], snapshot_digest=sha256_digest(body),
@@ -286,6 +291,7 @@ def main() -> int:
     check.add_argument("--cli-digest", required=True)
     check.add_argument("--cli-version", required=True)
     check.add_argument("--user", required=True, help="unprivileged system user that runs the CLI")
+    check.add_argument("--renewal", action="store_true", help="the content is unchanged; skip the dry-run install")
     push = commands.add_parser("push")
     push.add_argument("--ledger", type=Path, required=True)
     push.add_argument("--remote", required=True)
@@ -303,7 +309,7 @@ def main() -> int:
             atomic_write(args.output, canonical_json(result))
             print(f"assembled sequence {result['sequence']}: {result['materialized']}")
         elif args.command == "gate":
-            gate(args.feed, args.cli, args.cli_digest, args.cli_version, args.user)
+            gate(args.feed, args.cli, args.cli_digest, args.cli_version, args.user, args.renewal)
             print(f"released CLI {args.cli_version} accepts the feed")
         else:
             prepared = json.loads(args.publication.read_bytes())

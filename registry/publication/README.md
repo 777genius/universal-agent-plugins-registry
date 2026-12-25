@@ -116,7 +116,7 @@ distribution remains historical but cannot be used for install, new target, or
 update. Release revocation is terminal and blocks install, new target, repair,
 and rematerialization; safe removal and update to another non-revoked release
 remain possible. Evidence pointer or compatibility-policy changes advance only
-the snapshot sequence. Weekly refresh advances snapshot sequence and expiry
+the snapshot sequence. A renewal advances snapshot sequence and expiry
 without allocating a package release. Unchanged releases reuse their original
 signed source revision and `published_at` value even if `main` has advanced.
 The no-secret preparer reads only canonical `registry/directory.json`, validates
@@ -176,14 +176,15 @@ Before enabling `.github/workflows/directory-publication.yml`:
    creations**, and names only the installed App as an always-allowed bypass
    actor. Its paired immutability guard enables **Restrict updates** and
    **Restrict deletions** with **no bypass actors**. This fixed tag is absent
-   before launch and may be created only by the post-ceremony job; never create,
+   before launch and has no writer in the current workflows; never create,
    move, or delete it manually.
    The production marker gate targets only
    `directory-publication-schema-1-production`, restricts creations and updates,
    and names only the installed App as an always-allowed bypass actor. Its
    deletion guard blocks deletion with **no bypass actors**. Unlike sequence and
-   launch-approval tags, this marker is intentionally advanced after each
-   successful Pages deployment and never before it.
+   launch-approval tags, this marker moves: every publication advances it in
+   the same atomic push as the ledger, before Pages is deployed. It names the
+   publication Pages must serve, not proof that Pages already serves it.
    Before enabling the Pages compositor, add a creation gate named
    `Directory promotion intent publisher creation` targeting only
    `directory-publication-schema-1-promotion-intent-*`, with **Restrict
@@ -198,10 +199,12 @@ Before enabling `.github/workflows/directory-publication.yml`:
    an administration-capable session immediately before cutover. Later ruleset
    administration remains a trusted control-plane boundary; do not present
    the read-only runtime check as proof of the hidden bypass lists.
-   In addition, split `main` protection into two rulesets before enabling
-   publication. The `main` update/review gate must retain required PRs, strict
-   portable-catalog status checks, and resolved conversations for everyone except the installed dedicated
-   `uap-directory-publisher` App, which is its only always-allowed bypass actor.
+   In addition, split `main` protection into two rulesets. The `main`
+   update/review gate must retain required PRs, strict portable-catalog status
+   checks, and resolved conversations for everyone. The publisher App does not
+   push to `main`. Its always-allowed bypass there exists only so that the
+   previous workflow still works after a rollback; remove it once several
+   scheduled publications have succeeded. Reverting code does not restore it.
    For a solo owner, set `required_approving_review_count=0`,
    `require_last_push_approval=false`, and `require_extra_approval_for_unattributed_changes=false`.
    These settings remove an unavailable second-account approval, not PR/CI gates or any bypass/immutability protection.
@@ -210,44 +213,26 @@ Before enabling `.github/workflows/directory-publication.yml`:
    mergeable. It must never receive always-allowed bypass or permission to push
    directly to `main`.
    The separate `main` immutability guard must block deletion and force pushes,
-   require linear history, and have **no bypass actors**. This narrowly permits
-   the App's direct same-tree marker fast-forward while preventing the App from
-   rewriting or deleting `main`. This ruleset split is a production prerequisite;
-   do not run publication until a maintainer has configured and independently
-   reviewed it. No GitHub setting or credential is changed by this repository
-   patch, and a disposable-App test is intentionally deferred.
-4. Create the `directory-publication` and
-   `directory-publication-materialization` environments. Require trusted
-   maintainer approval, prevent administrator bypass, and restrict both to
-   protected `main`. With multiple maintainers prevent self-review; a solo
-   maintainer may approve their own explicitly authorized deployment, as in
-   this repository. This does not remove environment protection or grant
-   direct publication access to ordinary workflows. Put `DIRECTORY_PUBLISHER_APP_ID` and
-   `DIRECTORY_PUBLISHER_APP_PRIVATE_KEY` in both as environment secrets. Put the
-   base64 32-byte `DIRECTORY_ED25519_PRIVATE_KEY` seed only in
-   `directory-publication`, and set its environment variable
-   `DIRECTORY_SIGNING_KEY_ID` to the reviewed key ID. Never use repository-level
-   copies of these credentials.
-5. Create `directory-publication-ledger` from the intended Pages seed tree and
-   record its exact 40-character head. For the one and only first publication,
-   manually dispatch with `initialize_ledger=true` and that exact head as
-   `ledger_seed_commit`. Normal push, schedule, and dispatch events cannot
-   initialize. The first signed commit persists `ledger-contract.json` and an
-   immutable sequence-1 tag; every later signed commit atomically creates its
-   own immutable sequence tag. Missing pointers, a non-descendant branch, or a
-   sequence below the highest tag then fails closed. Never delete or recreate
-   the initialization marker or publication tags. Initialization alone does
-   not approve launch and must not create the launch-approval tag.
+   require linear history, and have **no bypass actors**.
+4. Create the `directory-publication` environment, prevent administrator bypass,
+   and restrict it to protected `main`. It holds the environment secrets
+   `DIRECTORY_ED25519_PRIVATE_KEY` (the base64 32-byte seed),
+   `DIRECTORY_PUBLISHER_APP_ID` and `DIRECTORY_PUBLISHER_APP_PRIVATE_KEY`. Only
+   the `publish` job and the compositor's marker job name this environment. Set
+   the variable `DIRECTORY_SIGNING_KEY_ID` to the reviewed key ID. Never use
+   repository-level copies of these secrets. A required reviewer is optional: a
+   waiting approval delays renewals and holds the publication queue. The
+   `directory-publication-materialization` environment is unused and is kept
+   only for rollback.
+5. `directory-publication-ledger` was initialized once from the Pages seed tree;
+   `ledger-contract.json` records that seed. No workflow can initialize it
+   again. Missing pointers, a non-descendant branch, or a gap in the sequence
+   tags fails closed. Never delete or recreate the ledger or its tags.
 6. With two or more maintainers, require separate CODEOWNER approval for the
    publication scripts, schemas, workflow, and this configuration. While solo,
-   use step 3's main policy; retain stale-approval dismissal, conversation resolution, and status checks. Configure the split `main` rulesets from step
-   3 rather than a single rule that would reject the marker fast-forward.
-7. Configure GitHub Pages for GitHub Actions. Grant the workflow its declared
-   permissions. After signing, the no-secret site job generates production from
-   that exact versioned snapshot, commits the static result without modifying
-   `registry/`, and the deployment job archives that exact resulting ledger
-   commit. Disable the legacy `Pages` workflow for production when this workflow
-   is enabled; it remains suitable for explicitly unsigned pull-request previews.
+   use step 3's main policy; retain stale-approval dismissal, conversation resolution, and status checks.
+7. Configure GitHub Pages for GitHub Actions. The `Pages` workflow only
+   validates pull-request previews; production is deployed by the compositor.
 8. Keep Actions restricted to immutable action SHAs and disallow workflows from
    approving pull requests. Do not add publication secrets to pull-request or
    `pull_request_target` workflows.
@@ -267,106 +252,72 @@ browser pages.
 
 ## Operation and recovery
 
-Pushes to `main`, a weekly schedule, and manual emergency dispatch use a
-Directory-only non-cancelling concurrency group. Discovery and Security can
-append signed feeds while Directory awaits approval. For source head `S`, the no-secret jobs derive
-a deterministic marker `P` from `S` and `github.run_id`. `P` has exactly parent
-`S`, the same tree, a fixed publisher identity, and a bounded hash-derived UTC
-timestamp. It therefore changes no paths and does not recurse through the
-workflow's path-filtered push trigger. Candidate `source_commit`, new
-in-repository release revisions, generated-site provenance, and downstream
-materialization all bind to `P`.
+`directory-publication.yml` runs after a push to `main` that changes a plugin,
+the Directory or its trust files, every Monday, and on manual dispatch. Runs
+queue; none is dropped or cancelled. Each run has these jobs:
 
-The signer first prepares immutable signed snapshot bytes in `S0` and site
-bytes in `M0`, without publishing either commit. After materialization approval,
-the privileged job authenticates the current ledger `H` and its feed lineage,
-then recreates `S1` with exactly the `S0` signed bytes on parent `H`, and `M1`
-with exactly the `M0` static bytes on parent `S1`. The atomic receive-pack
-transition updates `main` to marker `P`, ledger `H` to `M1`, and creates the
-absent sequence tag at `S1`, all with exact expected-old leases. Signed bytes
-are never regenerated on CAS retry. Unknown, partial, or unauthenticated
-readback fails closed; an exact committed tuple is idempotent. Feed changes
-after the protected authentication require a new authenticated attempt.
+1. `prepare` (no secrets, no npm) takes the current tip of `main` and the
+   sequence floor from the immutable tags, verifies packages and evidence, and
+   builds the exact unsigned snapshot. If the content equals the current
+   publication and at least 20 days of validity remain, nothing is published.
+   A 30-day snapshot is therefore renewed by the second weekly run, which leaves
+   two more weekly runs to retry a failed renewal.
+2. `build_site` runs npm on those snapshot bytes. Its output is untrusted: later
+   jobs take only the site archive from it.
+3. `publish` is the only job with secrets. It installs no npm or Python package
+   and takes the source commit, candidate and digests from `prepare` alone. It
+   requires the source commit to be on `main`, signs, requires the signed bytes
+   to equal the prepared snapshot, and rejects a site archive with unsafe paths
+   or files below `registry`, `discovery` or `security`. A pinned released CLI,
+   run by a separate system user, must then accept the signed feed; when only the
+   validity is renewed, it does not have to download an upstream package. The App
+   token is minted after that. One atomic push with exact leases moves the
+   ledger, creates the sequence tag and moves the production tag. If Discovery
+   or Security appended first, the same signed and site bytes are rebuilt on the
+   new head. `main` is never pushed.
+4. `deploy` calls the Pages compositor. It also runs when nothing had to be
+   published, so that any run repairs a stale Pages site.
 
-The accepted state is `(main=P, ledger=M1 or a protected feed descendant,
-sequence tag=S1)`. `M1` is the immediate materialization child of `S1`,
-preserves feed and signed-registry bytes, and matches the prepared site tree.
-An exact run retry rebuilds the same site and validates the authenticated
-lineage without allocating a sequence. Approval waits beyond the signed
-snapshot lifetime fail cleanly; operators must publish a newly signed higher
-sequence rather than extend an expired signature.
+`source_commit` is the published commit of `main`. Snapshots up to sequence 51
+name a generated marker commit instead; those commits stay in `main` history.
 
-Pushing `M1` is staging, not production promotion. The gate reads `latest.json`
-and both versioned artifacts from the immutable raw-commit origin for `M1` and
-requires the exact run publication ID, sequence, snapshot digest, `S1` tag, and
-ledger identity.
+### After a failure
 
-### Required catalog readiness
+A run that fails before the push has changed nothing, and the next run starts
+from the same ledger. The remote refs, not the reply to the push, decide whether
+a push succeeded. There is no staged state to resume or supersede.
 
-Every catalog deployment, including a resumed stage, requires the exact
-`catalog-publication-readiness-v1` artifact and its verified GitHub attestation.
-The credential-free producer exercises the released CLI in disposable
-GitHub-hosted homes against the signed candidate, checks the required complete
-client matrix, and runs bounded public MCP reads from acquired packages.
-The eleven source-policy conformance cases remain required. Installation
-eligibility changes are compared with signed production, never with an
-unpromoted staging snapshot.
+- Rerun the failed jobs, within one day while the artifacts exist. `publish`
+  reproduces the same commits and accepts a push that had already succeeded.
+- Otherwise rerun all jobs or dispatch the workflow. A run that already published
+  is recognized by its publication ID and only deploys.
+- Once a newer run has published, an older run can no longer publish: it fails
+  and changes nothing. Dispatch a new run instead of repeating it.
+- If only `deploy` failed, rerun it, dispatch the compositor, or wait for its
+  six-hour schedule.
+- To publish a site-only change, a signing-key switch or a new sequence with the
+  same content, dispatch with `force`.
+- Correct bad content with a reviewed higher sequence. Never move the ledger or a
+  sequence tag back.
 
-The artifact binds source and workflow commits, run/attempt, publication ID,
-sequence, snapshot digest, `S1`, `M1`, and the authenticated released CLI.
-A separate job validates the canonical artifact before obtaining an OIDC
-attestation; the producer has no OIDC, signing, publisher, or account secrets.
-CLI/MCP children also have a read-only filesystem outside their disposable
-case, isolated process visibility, and no access to producer control files.
-This Linux process sandbox is required; environment scrubbing alone is not a
-fallback and no VM is provisioned.
-The final gate verifies provenance and identity again. A failed, skipped,
-incomplete, or wrong-tuple gate cannot create an intent. The protected
-publisher hashes the exact gated readiness artifact and creates one immutable
-promotion-intent tag targeting `M1`, binding its run, sequence, signed digest,
-and readiness digest. This protected tag is the durable approval receipt after
-the Actions artifact expires; it contains no secret or executable code.
+Do not rerun a run that started before this flow was introduced: it uses the
+workflow of its own commit, which pushes to `main` and stages a sequence.
 
-Catalog evidence explicitly sets `runtime_claims=false`. Native preparation,
-registration, public MCP calls, authenticated model runtime, OAuth, and ChatGPT
-UI are distinct outcomes. The owner's 2026-08-31 decision removed the account
-ceremony as a publication prerequisite, not the signature or source-safety
-checks. Missing account results remain untested and must not update the hero
-matrix or runtime approval marker.
+GitHub disables cron workflows in a public repository after 60 days without
+repository activity. The weekly `keepalive` job re-enables every workflow that is
+active or was disabled for inactivity, and leaves manually disabled ones alone.
 
-A failed deployment or gate leaves the prior GitHub Pages production pointer
-in place and is retried from the already signed `S1` and authenticated `M1`;
-it never allocates a new sequence merely to repeat a test.
+### Checks that no longer gate publication
 
-### Separate account-runtime evidence
+The client matrix, the eleven source-policy cases and the account-runtime
+ceremony are not part of publication. `catalog-publication-readiness.yml` has no
+caller. No promotion intents are created after sequence 51 and no launch-approval
+tag exists; the compositor still validates the existing intents. A package that
+breaks one client can therefore be published if pull-request validation and the
+released-CLI gate accept it. Missing account results remain untested and must not
+update the hero matrix.
 
-The explicit dispatch-only `account-runtime-evidence` mode retains the strict
-legacy observer and consent checks. It requires an exact staged resume and
-does not deploy Pages. Its existing restrictions are unchanged: it is not a
-general post-production runtime runner.
-
-Only after that separate ceremony succeeds, a job in the protected
-`directory-publication` environment creates the absent, immutable
-`directory-publication-schema-1-launch-approved` tag at that exact `M`. It
-first reacquires protected `main` and the ledger branch, requires both exact
-ceremony heads, and validates the state contract in
-`launch-approved-marker.json`. An exact rerun accepts only the existing tag at
-the same commit.
-
-The account-runtime lane reacquires and validates that protected marker.
-Its target must be the single-parent materialization child of its matching
-immutable sequence tag, must leave signed `registry/` bytes unchanged, and must
-be an ancestor of the current materialized ledger head. The repository
-identity, schema, bootstrap seed contract, sequence-tag namespace, launch
-signing key, snapshot paths, and initial sequence floor must match the
-code-owned marker contract. A failed account-runtime sequence has no accepted
-runtime result; a higher sequence alone cannot supply one. Replayed, moved,
-rollback, cross-repository, unrelated-lineage,
-and stale-head markers fail closed, and pull-request artifacts are not consumed
-by either marker job.
-
-Weekly expiry refreshes, evidence-only snapshots, suspensions, and revocations
-use the required catalog-readiness path, not this account-runtime marker.
+### Production observation and Pages composition
 
 The scheduled production observer resolves
 `directory-publication-schema-1-production`, derives the signed identity from
@@ -397,7 +348,9 @@ baseline status becomes unavailable before initialization, deployment fails
 closed. After Pages succeeds, a separate protected job checks that exact
 run/attempt's successful Pages deployment receipt and advances the production
 marker monotonically; a late older marker job reports superseded rather than
-rolling it back. This marker job does not hold the Pages lock, but its owner
+rolling it back. A Directory publication has already moved the marker in its own
+push, so this job then has nothing to do and is skipped. This marker job
+does not hold the Pages lock, but its owner
 approval can delay feed observers even though Pages is already live. Marker
 jobs use a separate bounded FIFO queue so an approval wait never holds the
 Pages lock or blocks feed signing. Operators should inspect and resolve old
@@ -506,7 +459,7 @@ Pages jobs; wait for all external Pages deployment statuses to become terminal.
 Revert the workflow code through a reviewed change, preserving the signed
 ledger, immutable intent tags, production marker, and rulesets. Never delete
 or move those refs to undo a release. Resume from the latest authenticated
-state with a newly approved higher Directory sequence when needed.
+state with a higher Directory sequence when needed.
 
 Key rotation has one concrete overlap/retirement gate:
 

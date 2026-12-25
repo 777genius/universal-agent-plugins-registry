@@ -83,7 +83,7 @@ def selected_release(snapshot: dict[str, Any], product_id: str, cli_version: str
 
 
 def verify(
-    snapshot: dict[str, Any], search: dict[str, Any], add: dict[str, Any], *,
+    snapshot: dict[str, Any], search: dict[str, Any], add: dict[str, Any] | None, *,
     sequence: int, snapshot_digest: str, product_id: str, cli_version: str,
 ) -> None:
     require(positive_int(snapshot.get("sequence"), "snapshot sequence") == sequence, "snapshot sequence does not match the gated sequence")
@@ -118,6 +118,8 @@ def verify(
     for field, expected in expected_search.items():
         require(result.get(field) == expected, f"search result {field} does not match the selected release")
 
+    if add is None:
+        return
     require(add.get("result") == "success", "released CLI Cursor dry-run did not succeed")
     data = add.get("data")
     require(isinstance(data, dict), "add.data must be an object")
