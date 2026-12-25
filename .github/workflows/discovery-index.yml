@@ -699,7 +699,6 @@ jobs:
       contents: read
     outputs:
       ledger_commit: ${{ steps.publish.outputs.ledger_commit }}
-      sequence: ${{ steps.sign.outputs.sequence }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -894,49 +893,3 @@ jobs:
       - run: |
           echo "Discovery scan was incomplete. Diagnostics were retained and publication was skipped." >&2
           exit 1
-
-  deploy:
-    name: Compose the newest approved Directory and feeds
-    if: needs.sign-and-publish.result == 'success'
-    needs: sign-and-publish
-    uses: ./.github/workflows/pages-production-compositor.yml
-    secrets: inherit
-    permissions:
-      actions: read
-      contents: read
-      deployments: read
-      pages: write
-      id-token: write
-
-  observe:
-    name: Verify exact production Discovery sequence
-    needs: [sign-and-publish, deploy]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.13"
-      - name: Install pinned verification dependencies
-        run: python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
-      - name: Reacquire bounded production artifacts and verify signature
-        env:
-          EXPECTED_SEQUENCE: ${{ needs.sign-and-publish.outputs.sequence }}
-        run: |
-          python3 scripts/observe_discovery_index.py \
-            --origin https://777genius.github.io/universal-agent-plugins-registry/discovery \
-            --trusted-keys registry/discovery/trusted-keys.json \
-            --minimum-sequence "${EXPECTED_SEQUENCE}" \
-            --output "$RUNNER_TEMP/discovery-observation.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: discovery-production-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/discovery-observation.json
-          if-no-files-found: error
-          retention-days: 30

@@ -1,6 +1,11 @@
 name: Compose current production Pages
 
 on:
+  # The feed workflows only append to the ledger; each success is deployed here.
+  workflow_run:
+    workflows: [Signed Discovery Index, Signed Security Index]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "29 */6 * * *"
@@ -30,6 +35,7 @@ permissions:
 jobs:
   compose:
     name: Serialize, authenticate, and deploy the latest approved composition
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -48,6 +54,8 @@ jobs:
       directory_commit: ${{ steps.plan.outputs.directory_commit }}
       ledger_head: ${{ steps.plan.outputs.ledger_head }}
       production_marker: ${{ steps.plan.outputs.production_marker }}
+      discovery_sequence: ${{ steps.feeds.outputs.discovery_sequence }}
+      security_sequence: ${{ steps.feeds.outputs.security_sequence }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,6 +85,7 @@ jobs:
           echo "ledger_head=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ledger_head"])' "${RUNNER_TEMP}/composition.json")" >> "$GITHUB_OUTPUT"
           echo "production_marker=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["production_marker"])' "${RUNNER_TEMP}/composition.json")" >> "$GITHUB_OUTPUT"
       - name: Verify current signatures and compose approved site with live feeds
+        id: feeds
         run: |
           ledger_head="${{ steps.plan.outputs.ledger_head }}"
           directory_commit="${{ steps.plan.outputs.directory_commit }}"
@@ -108,6 +117,11 @@ jobs:
           fi
           test -z "$(git -C production-pages-tree diff --name-only -- . ':!discovery' ':!security')"
           test -z "$(git -C production-pages-tree ls-files --others --exclude-standard | awk '$0 !~ /^(discovery|security)\//')"
+          for feed in discovery security; do
+            if test -f "production-pages-tree/${feed}/latest.json"; then
+              echo "${feed}_sequence=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sequence"])' "production-pages-tree/${feed}/latest.json")" >> "$GITHUB_OUTPUT"
+            fi
+          done
           tar --directory production-pages-tree -cf "${RUNNER_TEMP}/artifact.tar" --exclude=.git --exclude=.github .
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -188,3 +202,47 @@ jobs:
             --repo exact-pages-tree --production-new "${EXPECTED_PRODUCTION_COMMIT}" \
             --production-tag "${marker_ref}")"
           echo "status=${status}" >> "$GITHUB_OUTPUT"
+
+  verify_live:
+    name: Verify the live Discovery and Security sequences
+    needs: compose
+    # A calling workflow verifies its own feed.
+    if: github.workflow == 'Compose current production Pages'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned verification dependencies
+        run: python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
+      - name: Observe the deployed or newer signed sequences
+        env:
+          DISCOVERY_SEQUENCE: ${{ needs.compose.outputs.discovery_sequence }}
+          SECURITY_SEQUENCE: ${{ needs.compose.outputs.security_sequence }}
+        run: |
+          observe() {
+            python3 "scripts/observe_$1_index.py" \
+              --origin "https://777genius.github.io/universal-agent-plugins-registry/$1" \
+              --trusted-keys registry/discovery/trusted-keys.json \
+              --minimum-sequence "$2" --attempts 1 --output "${RUNNER_TEMP}/feeds/$1.json"
+          }
+          # Pages lets its CDN cache the pointers for ten minutes.
+          for _ in {1..12}; do
+            if observe discovery "${DISCOVERY_SEQUENCE}" &&
+              { test -z "${SECURITY_SEQUENCE}" || observe security "${SECURITY_SEQUENCE}"; }; then
+              exit 0
+            fi
+            sleep 60
+          done
+          exit 1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: feeds-production-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/feeds
+          if-no-files-found: error
+          retention-days: 30

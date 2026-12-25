@@ -14,11 +14,15 @@ The scan job receives only GitHub's read-only job token. It never receives a
 signing or publishing secret and never executes acquired package content. The
 `discovery-publication` job receives a Discovery-only Ed25519 key plus the
 repository-scoped publisher App. A complete candidate is appended to the
-`directory-publication-ledger` branch and tagged immutably. Only then does
-`discovery/latest.json` advance and the exact ledger tree deploy to Pages.
+`directory-publication-ledger` branch and tagged immutably, which advances
+`discovery/latest.json`. The feed workflow does not deploy: its successful run
+starts `Compose current production Pages`, as does a successful Security run.
+That workflow deploys the current ledger and then requires Pages to serve the
+deployed Discovery and Security sequences with valid signatures. If it fails,
+rerun or dispatch it, or wait for its six-hour schedule; do not repeat the scan.
 
-An incomplete scan, invalid signature, stale ledger head, non-atomic push, or
-failed production observation leaves the last-known-good pointer unchanged.
+An incomplete scan, invalid signature, stale ledger head, or non-atomic push
+leaves the last-known-good pointer unchanged.
 The website reads that pointer at runtime, so a fresh index does not require a
 frontend rebuild.
 
