@@ -113,7 +113,7 @@ class GuardTests(unittest.TestCase):
                 patch.object(isolation.subprocess, "Popen") as popen:
             with self.assertRaisesRegex(RuntimeError, "working Linux pidfds"):
                 isolation.run_isolated(["/usr/bin/true"], writable_root=self.case, cwd=self.case,
-                                       env={}, read_only_paths=(), timeout=1)
+                                       env={}, read_only_paths=(), timeout=1, bwrap=Path(sys.executable))
             popen.assert_not_called()
 
 
