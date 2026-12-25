@@ -548,9 +548,16 @@ def bounded_package_files(repository: PinnedRepository, package_path: str, *,
     # keep large packages inside a slice, and size and pack limits are enforced
     # while the blobs are still being transferred.
     from scripts.skillspector_acquisition import read_blobs
-    blobs = read_blobs(repository, [object_id for _, _, object_id in records], max_files=max_files,
-                       max_file_bytes=max_file_bytes, max_tree_bytes=max_tree_bytes,
-                       budget=budget or WorkBudget(1800))
+    try:
+        blobs = read_blobs(repository, [object_id for _, _, object_id in records], max_files=max_files,
+                           max_file_bytes=max_file_bytes, max_tree_bytes=max_tree_bytes,
+                           budget=budget or WorkBudget(1800))
+    except CheckpointYield as error:
+        # Only an expired slice may yield. A single stalled Git command is this
+        # package's failure, otherwise every later slice would stall on it again.
+        if budget:
+            budget.check()
+        raise BridgeError("package acquisition timed out") from error
     result: list[tuple[str, int, bytes]] = []
     for full_path, mode, object_id in records:
         body = blobs[object_id]

@@ -19,6 +19,7 @@ import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from scripts.discovery_checkpoint import CheckpointYield
 from scripts.build_bridges import BridgeError, PinnedRepository
 from scripts.build_discovery_index import (
     CODE_SEARCH_REQUEST_INTERVAL_SECONDS,
@@ -151,6 +152,16 @@ class DiscoveryAcquisitionTests(unittest.TestCase):
         with mock.patch("scripts.build_discovery_index.git", return_value=tree):
             with self.assertRaisesRegex(DiscoveryError, "path must be non-empty ASCII"):
                 bounded_package_files(repository, "plugins/demo")
+
+    def test_stalled_read_is_a_package_error_unless_the_slice_expired(self) -> None:
+        tree = b"100644 blob " + b"b" * 40 + b"\tplugins/demo/file\0"
+        for budget, expected in ((None, BridgeError), (mock.Mock(), BridgeError),
+                                 (mock.Mock(check=mock.Mock(side_effect=[None, CheckpointYield("slice")])), CheckpointYield)):
+            repository = mock.Mock(root=Path("/tmp/inert-mirror"), revision="a" * 40, work_budget=budget)
+            with mock.patch("scripts.build_discovery_index.git", return_value=tree), mock.patch(
+                    "scripts.skillspector_acquisition.read_blobs", side_effect=CheckpointYield("command")):
+                with self.assertRaises(expected):
+                    bounded_package_files(repository, "plugins/demo")
 
     def test_scan_passes_job_token_only_to_remote_acquisition(self) -> None:
         pinned = mock.Mock()
