@@ -32,6 +32,10 @@ can name several agents, but it never changes every detected client silently.
 
 [Universal Agent Plugins CLI](https://github.com/777genius/universal-agent-plugins)
 
+The CLI repository is the product home and npm facade source. Its facade
+installs the `agentplugins` binary; `plugin-kit-ai` remains the shared Go
+implementation engine, and the engine is not duplicated in this registry.
+
 `universal-agent-plugins` is the npm package; `agentplugins` is the installed
 command. The CLI's `upstream`, `community bridge`, `community`, and `direct source`
 labels describe where a package came from. A catalog entry is not official vendor
