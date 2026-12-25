@@ -305,12 +305,15 @@ class CoverageTests(unittest.TestCase):
     def test_input_limit_is_enforced_before_blob_body_is_acquired(self):
         pinned = mock.Mock(root=Path("/unused"), revision="a" * 40, work_budget=None)
         tree = b"100644 blob " + b"b" * 40 + b"\tskills/demo/SKILL.md\0"
-        with mock.patch.object(acquisition, "git", side_effect=[tree, b"20"]) as git:
+        with mock.patch.object(acquisition, "git", return_value=tree), \
+             mock.patch("scripts.skillspector_acquisition._object_sizes", return_value={"b" * 40: 20}), \
+             mock.patch("scripts.skillspector_acquisition._pack_files") as packs, \
+             mock.patch("scripts.skillspector_acquisition._run_git") as read:
             with self.assertRaises(acquisition.DiscoveryInputLimitError):
                 acquisition.bounded_package_files(pinned, "skills/demo", max_files=512,
                     max_file_bytes=16, max_tree_bytes=16)
-        self.assertEqual(git.call_count, 2)
-        self.assertFalse(any("show" in call.args for call in git.call_args_list))
+        packs.assert_not_called()
+        read.assert_not_called()
 
     def test_oversized_source_has_an_explicit_limit_refusal_without_materializing(self):
         with tempfile.TemporaryDirectory() as temporary:

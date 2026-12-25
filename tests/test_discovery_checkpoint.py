@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from scripts import skillspector_acquisition
 from scripts import build_bridges, build_discovery_index as builder
 from scripts import discovery_checkpoint
 from scripts.discovery_checkpoint import CheckpointYield, DiscoveryCheckpoint, WorkBudget, atomic_json
@@ -613,7 +614,7 @@ class DiscoveryCheckpointTests(unittest.TestCase):
                 "--config", str(root / "config.json"), "--checkpoint-dir", str(checkpoint_dir),
                 "--mirror-root", str(mirror), "--repository-workers", "1", "--work-budget-seconds", "30",
                 "--output", str(root / "candidate.json"), "--diagnostics-output", str(root / "diagnostics.json")]
-            original_scan, original_popen, original_git = builder.scan_repository, subprocess.Popen, builder.git
+            original_scan, original_popen, original_git = builder.scan_repository, subprocess.Popen, skillspector_acquisition._run_git
             budget = WorkBudget(30)
             current = []
             stalled = []
@@ -621,15 +622,15 @@ class DiscoveryCheckpointTests(unittest.TestCase):
             def scan(name, *args):
                 current[:] = [name]
                 return original_scan(name, *args)
-            def bounded_git(directory, *args, **kwargs):
-                if current == ["second/repo"] and args[0] == "show":
+            def bounded_git(repository, arguments, budget_, **kwargs):
+                if current == ["second/repo"] and arguments == ["cat-file", "--batch"]:
                     # Reserve the short deadline for the stalled boundary,
                     # independent of fixture Git speed on an overloaded CI VM.
                     stalled_started.append(time.monotonic())
                     budget.deadline = stalled_started[-1] + 0.2
-                return original_git(directory, *args, **kwargs)
+                return original_git(repository, arguments, budget_, **kwargs)
             def popen(arguments, **kwargs):
-                if current == ["second/repo"] and arguments[:2] == ["git", "show"]:
+                if current == ["second/repo"] and arguments[-2:] == ["cat-file", "--batch"]:
                     # Inert test-only process and child retain both output pipes.
                     # The actual Git runner must kill the group before draining.
                     arguments = [sys.executable, "-c", "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(3)']); time.sleep(3)"]
@@ -637,7 +638,7 @@ class DiscoveryCheckpointTests(unittest.TestCase):
                     stalled.append(process)
                     return process
                 return original_popen(arguments, **kwargs)
-            with mock.patch.object(builder, "WorkBudget", return_value=budget), mock.patch.object(builder, "GitHubAPI", return_value=api), mock.patch.object(builder, "repository_states", return_value=states), mock.patch.object(builder, "scan_repository", side_effect=scan), mock.patch.object(builder, "git", side_effect=bounded_git), mock.patch.object(build_bridges.subprocess, "Popen", side_effect=popen), mock.patch("sys.argv", command):
+            with mock.patch.object(builder, "WorkBudget", return_value=budget), mock.patch.object(builder, "GitHubAPI", return_value=api), mock.patch.object(builder, "repository_states", return_value=states), mock.patch.object(builder, "scan_repository", side_effect=scan), mock.patch.object(skillspector_acquisition, "_run_git", side_effect=bounded_git), mock.patch.object(build_bridges.subprocess, "Popen", side_effect=popen), mock.patch("sys.argv", command):
                 self.assertEqual(builder.main(), 4)
             self.assertEqual(len(stalled), 1)
             self.assertLess(time.monotonic() - stalled_started[0], 2)
