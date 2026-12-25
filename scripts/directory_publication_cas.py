@@ -751,74 +751,6 @@ def atomic_rebased_materialized_transition(
     raise CasError("materialized publication push failed with exact pre-state still present")
 
 
-def evidence_transition(
-    repo: Path, remote: str, *, main_old: str, main_new: str,
-    ledger_old: str, ledger_new: str, approval_target: str, approval_tag: str,
-    attempts: int = 3,
-    push_runner: Callable[[Sequence[str]], bool] | None = None,
-) -> str:
-    """Atomically append evidence, select it on main, and approve the gated ledger.
-
-    The approval tag deliberately targets ``approval_target``: that is the
-    exact staged publication whose protected live gate produced the evidence.
-    Discovery-only commits may already follow it before the permanent evidence
-    child is appended to ``ledger_old``.
-    """
-    for value, label in (
-        (main_old, "old main"), (main_new, "new main"),
-        (ledger_old, "old ledger"), (ledger_new, "new ledger"),
-        (approval_target, "approval target"),
-    ):
-        _require_sha(value, label)
-    if approval_tag != "refs/tags/directory-publication-schema-1-launch-approved":
-        raise CasError("launch approval tag is outside the fixed namespace")
-    if not 1 <= attempts <= 3:
-        raise CasError("attempt count must be between one and three")
-    if _git(repo, ["merge-base", "--is-ancestor", approval_target, ledger_old], check=False).returncode != 0:
-        raise CasError("approval target is not an ancestor of the evidence parent")
-    if _git(repo, ["show", "-s", "--format=%P", ledger_new]).stdout.strip().split() != [ledger_old]:
-        raise CasError("evidence ledger commit is not the exact parent child")
-    if _git(repo, ["show", "-s", "--format=%P", main_new]).stdout.strip().split() != [main_old]:
-        raise CasError("evidence main commit is not the exact parent child")
-    main_ref = "refs/heads/main"
-    ledger_ref = "refs/heads/directory-publication-ledger"
-    before = RefState(main_old, ledger_old, None)
-    committed = RefState(main_new, ledger_new, approval_target)
-    arguments = [
-        "-c", "core.hooksPath=/dev/null", "push", "--atomic",
-        f"--force-with-lease={main_ref}:{main_old}",
-        f"--force-with-lease={ledger_ref}:{ledger_old}",
-        f"--force-with-lease={approval_tag}:",
-        remote,
-        f"{main_new}:{main_ref}", f"{ledger_new}:{ledger_ref}",
-        f"{approval_target}:{approval_tag}",
-    ]
-    for _attempt in range(attempts):
-        try:
-            state = read_ref_state(repo, remote, main_ref, ledger_ref, approval_tag)
-        except subprocess.CalledProcessError:
-            continue
-        if state == committed:
-            return "committed"
-        if state != before:
-            raise CasError(f"evidence publication ref conflict: observed {state}")
-        if push_runner is not None:
-            push_runner(arguments)
-        else:
-            _git(repo, arguments, check=False)
-        # The transport response is never authoritative. Resolve success,
-        # conflict, or safe retry from one exact three-ref readback.
-        try:
-            state = read_ref_state(repo, remote, main_ref, ledger_ref, approval_tag)
-        except subprocess.CalledProcessError:
-            continue
-        if state == committed:
-            return "published"
-        if state != before:
-            raise CasError(f"evidence publication ref conflict after push: observed {state}")
-    raise CasError("evidence publication push failed with exact pre-state still present")
-
-
 def production_transition(
     repo: Path, remote: str, *, production_new: str, production_tag: str,
     attempts: int = 3, push_runner: Callable[[Sequence[str]], bool] | None = None,
@@ -1081,18 +1013,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
     rebase_parser.add_argument("--sequence-tag", required=True)
     rebase_parser.add_argument("--publication-id", required=True)
     rebase_parser.add_argument("--result", type=Path, required=True)
-    evidence_parser = subparsers.add_parser("evidence-publish")
-    evidence_parser.add_argument("--repo", type=Path, default=Path.cwd())
-    evidence_parser.add_argument("--remote", default="origin")
-    evidence_parser.add_argument("--main-old", required=True)
-    evidence_parser.add_argument("--main-new", required=True)
-    evidence_parser.add_argument("--ledger-old", required=True)
-    evidence_parser.add_argument("--ledger-new", required=True)
-    evidence_parser.add_argument("--approval-target", required=True)
-    evidence_parser.add_argument(
-        "--approval-tag",
-        default=feed.approval_ref,
-    )
     production_parser = subparsers.add_parser("production-publish")
     production_parser.add_argument("--repo", type=Path, default=Path.cwd())
     production_parser.add_argument("--remote", default="origin")
@@ -1131,8 +1051,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
                 contract = load_modern_deployment_contract()
             except PublicationError as error:
                 raise CasError(str(error)) from error
-            if args.command == "evidence-publish":
-                raise CasError("modern evidence must enter a new reviewed signed publication")
             for name in ("ledger_old", "signed", "prepared_signed", "production_new", "current"):
                 commit = getattr(args, name, None)
                 if commit is not None:
@@ -1175,12 +1093,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
                 "materialized": published.materialized, "ledger_head": published.ledger_head,
             }, sort_keys=True) + "\n", encoding="ascii")
             result = published.status
-        elif args.command == "evidence-publish":
-            result = evidence_transition(
-                args.repo, args.remote, main_old=args.main_old, main_new=args.main_new,
-                ledger_old=args.ledger_old, ledger_new=args.ledger_new,
-                approval_target=args.approval_target, approval_tag=args.approval_tag,
-            )
         elif args.command == "production-publish":
             result = production_transition(
                 args.repo, args.remote, production_new=args.production_new,

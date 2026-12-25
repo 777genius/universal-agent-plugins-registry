@@ -163,7 +163,6 @@ class DeferredNativeCIContract(unittest.TestCase):
                 self.assertEqual(jobs[name]["runs-on"], "ubuntu-latest")
                 self.assertNotIn("if", jobs[name])
                 self.assertIn("steps", jobs[name])
-        # The bubblewrap/AppArmor isolation requires the pinned supported image.
         self.assertEqual(jobs["portable-catalog"]["runs-on"], "ubuntu-24.04")
         self.assertIn("python3 -m unittest discover -s tests", source)
 

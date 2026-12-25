@@ -23,7 +23,6 @@ import verify_directory_publication
 import prepare_directory_publication
 import prepare_launch_evidence
 import materialize_launch_evidence
-import observe_production_latest
 import sign_directory_publication
 
 OBSERVER_SPEC = importlib.util.spec_from_file_location(
@@ -168,11 +167,6 @@ class FloorBeforeIOTests(unittest.TestCase):
                 output.assert_not_called()
 
     def test_remaining_directory_flow_sequence_clis_reject_before_io(self) -> None:
-        observe_base = [
-            "observe", "--publication-id", "id", "--publication-snapshot-digest", "sha256:" + "a" * 64,
-            "--publication-source-commit", "b" * 40, "--publication-ledger-commit", "c" * 40,
-            "--output", "output", "--publication-sequence",
-        ]
         materialize_base = [
             "materialize", "prepare-bundle", "--artifact-dir", "artifacts", "--repository", "owner/repo",
             "--workflow", "owner/repo/.github/workflows/test.yml", "--source-ref", "refs/heads/main",
@@ -183,13 +177,6 @@ class FloorBeforeIOTests(unittest.TestCase):
             "--expected-publication-source-commit", "c" * 40, "--expected-publication-sequence",
         ]
         for text in ("01", "+1", str(MAXIMUM + 1)):
-            with self.subTest(tool="observe", text=text), mock.patch.object(sys, "argv", [*observe_base, text]), mock.patch.object(
-                observe_production_latest.tempfile, "TemporaryDirectory",
-            ) as temporary, mock.patch.object(observe_production_latest, "fetch_production_directory") as network:
-                with self.assertRaises(SystemExit):
-                    observe_production_latest.main()
-                temporary.assert_not_called()
-                network.assert_not_called()
             with self.subTest(tool="materialize", text=text), mock.patch.object(sys, "argv", [*materialize_base, text]), mock.patch.object(
                 materialize_launch_evidence, "build_bundle",
             ) as build, mock.patch.object(materialize_launch_evidence, "write_outputs") as output:
