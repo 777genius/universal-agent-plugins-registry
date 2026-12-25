@@ -265,6 +265,7 @@ def gate(feed: Path, cli: Path, cli_digest: str, cli_version: str, user: str, re
                 search = json.loads(run("search", GATE_PRODUCT, "--format", "json"))
                 add = None if renewal else json.loads(
                     run("add", GATE_PRODUCT, "--dry-run", "--target", "cursor", "--format", "json"))
+                require(renewal or isinstance(add, dict), "released CLI returned no dry-run result")
             finally:
                 subprocess.run([*as_user, "rm", "-rf", str(home)], check=False, cwd="/")
     parity.verify(json.loads(body), search, add, sequence=latest["sequence"], snapshot_digest=sha256_digest(body),
