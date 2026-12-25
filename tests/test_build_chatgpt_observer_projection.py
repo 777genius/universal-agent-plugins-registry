@@ -549,11 +549,12 @@ class ChatGPTProjectionGeneratorTests(unittest.TestCase):
                 if label == "projection":
                     self.write_projection_json(self.projection / ".app.json", {"apps": {"demo": {"id": APP_ID}}})
 
-    def test_stale_snapshot_fails_closed(self) -> None:
+    def test_snapshot_age_does_not_block(self) -> None:
         self.snapshot["expires_at"] = "2026-08-29T00:00:00Z"
         self.write_signed_snapshot()
-        with self.assertRaisesRegex(PublicationError, "expired"):
-            generator.generate(self.args())
+        self.write_add()
+        self.write_state()
+        generator.generate(self.args())
 
     def test_release_source_and_digest_mismatches_fail_closed(self) -> None:
         cases = (

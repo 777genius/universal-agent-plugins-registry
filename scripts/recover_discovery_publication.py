@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flag a stale Directory approval before it can silently expire Discovery.
+"""Flag a Discovery publication that has stopped running, and any approval blocking it.
 
 This check is read-only. Directory approvals protect signing and publication;
 an operator must review any flagged run before changing its state.
@@ -17,6 +17,8 @@ from typing import Callable
 
 
 REPOSITORY = "777genius/universal-agent-plugins-registry"
+# Discovery is scheduled every six hours; this is how long it may go without a new publication.
+MAXIMUM_AGE = timedelta(hours=108)
 def timestamp(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
@@ -29,12 +31,12 @@ def select_stale_approval(
     jobs_for_run: Callable[[int], list[dict]],
     *,
     now: datetime,
-    expires_at: datetime,
-    minimum_remaining: timedelta = timedelta(hours=60),
+    generated_at: datetime,
+    maximum_age: timedelta = MAXIMUM_AGE,
     approval_grace: timedelta = timedelta(hours=6),
 ) -> tuple[int, str] | None:
     """Report an old waiting job; never infer that its publication is unsigned."""
-    if expires_at - now > minimum_remaining:
+    if now - generated_at < maximum_age:
         return None
     candidates = sorted(
         (
@@ -89,9 +91,9 @@ def main() -> int:
         raise ValueError("invalid Discovery snapshot path")
     snapshot = gh_json(f"{base}/contents/discovery/{snapshot_path}?ref=directory-publication-ledger", raw=True)
     now = datetime.now(timezone.utc)
-    expires_at = timestamp(snapshot["expires_at"])
-    if expires_at - now > timedelta(hours=60):
-        print(f"Discovery is fresh until {expires_at.isoformat()}; no recovery needed")
+    generated_at = timestamp(snapshot["generated_at"])
+    if now - generated_at < MAXIMUM_AGE:
+        print(f"Discovery was published at {generated_at.isoformat()}; no recovery needed")
         return 0
 
     runs = gh_json(f"{base}/actions/workflows/directory-publication.yml/runs?status=waiting&per_page=100")["workflow_runs"]
@@ -104,7 +106,7 @@ def main() -> int:
             raise ValueError("Directory jobs response is invalid")
         return jobs
 
-    candidate = select_stale_approval(runs, jobs_for_run, now=now, expires_at=expires_at)
+    candidate = select_stale_approval(runs, jobs_for_run, now=now, generated_at=generated_at)
     if candidate is not None:
         run_id, job_name = candidate
         print(
@@ -113,11 +115,8 @@ def main() -> int:
             "then approve or reject the exact pending publication and refresh Discovery."
         )
         return 1
-    if expires_at <= now:
-        print(f"Discovery expired at {expires_at.isoformat()}; no safely identifiable Directory blocker found")
-        return 1
-    print(f"Discovery expires at {expires_at.isoformat()}; no stale Directory approval found")
-    return 0
+    print(f"No Discovery publication since {generated_at.isoformat()}; no safely identifiable Directory blocker found")
+    return 1
 
 
 if __name__ == "__main__":

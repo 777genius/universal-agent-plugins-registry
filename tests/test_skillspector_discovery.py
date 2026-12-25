@@ -116,11 +116,11 @@ class PublishedDirectoryTests(unittest.TestCase):
             discovery.load_published_plugins(WorkBudget(10), fetch=lambda relative, *_: feed[relative],
                 trusted_keys=self.fixtures / "trusted-keys.json", current=datetime(2026, 8, 21, tzinfo=timezone.utc))
 
-    def test_expired_directory_does_not_refresh_card_identity(self):
+    def test_future_directory_does_not_refresh_card_identity(self):
         feed = self.feed()
         with self.assertRaises(discovery.DiscoveryError):
             discovery.load_published_plugins(WorkBudget(10), fetch=lambda relative, *_: feed[relative],
-                trusted_keys=self.fixtures / "trusted-keys.json", current=datetime(2026, 10, 28, tzinfo=timezone.utc))
+                trusted_keys=self.fixtures / "trusted-keys.json", current=datetime(2026, 1, 1, tzinfo=timezone.utc))
 
     def test_cloudflare_skill_bridge_is_distinct_from_legacy_mcp_only_distribution(self):
         source = json.loads((discovery.ROOT / "registry/directory.json").read_bytes())

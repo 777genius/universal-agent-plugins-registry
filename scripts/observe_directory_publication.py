@@ -114,7 +114,6 @@ def observe_once(
         require(snapshot["sequence"] == envelope["sequence"] == latest["sequence"], "Directory artifact sequence mismatch")
         now = datetime.now(timezone.utc)
         require(now >= parse_timestamp(snapshot["generated_at"], "generated_at"), "Directory snapshot is not active yet")
-        require(now < parse_timestamp(snapshot["expires_at"], "expires_at"), "Directory snapshot is expired")
         return {
             "observation_schema_version": 2,
             "feed": "directory",

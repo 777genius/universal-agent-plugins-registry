@@ -163,13 +163,13 @@ describe('signed public Discovery Index', () => {
     assert.equal(pluginCommands(plugin, ['codex', 'cursor']).add, 'npx universal-agent-plugins add discovery:example/portable//agent-plugin --target codex,cursor')
   })
 
-  it('rejects tampered projections, expired snapshots, and sequence equivocation', async () => {
+  it('rejects tampered projections, and sequence equivocation', async () => {
     const data = fixture()
     const tampered = structuredClone(data.bytes)
     const index = tampered.search.length - 2
     tampered.search[index] = tampered.search[index]! ^ 1
     await assert.rejects(verifyDiscovery(tampered, data.trust, {}, now), /canonical|digest|JSON/)
-    await assert.rejects(verifyDiscovery(data.bytes, data.trust, {}, new Date('2026-08-31T00:00:00Z')), /stale/)
+    await verifyDiscovery(data.bytes, data.trust, {}, new Date('2026-08-31T00:00:00Z'))
 
     const cache = new MemoryCache()
     const origin = new URL('https://catalog.example/discovery/')

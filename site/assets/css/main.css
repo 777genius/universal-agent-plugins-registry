@@ -117,7 +117,6 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .hero-quick-start__footer span { margin-right: 5px; color: var(--green); font-size: .75rem; font-weight: 900; }
 .preview-banner { padding: 9px 20px; border-bottom: 1px solid color-mix(in srgb, var(--coral) 55%, var(--line)); background: color-mix(in srgb, var(--coral) 10%, var(--surface-solid)); color: var(--text); text-align: center; font-size: .76rem; }
 .directory-meta { padding: 8px 20px; border-bottom: 1px solid var(--line); background: var(--surface-solid); color: var(--muted); text-align: center; font-size: .72rem; }
-.directory-meta--stale { border-bottom-color: color-mix(in srgb, var(--coral) 55%, var(--line)); background: color-mix(in srgb, var(--coral) 10%, var(--surface-solid)); color: var(--text); }
 .hero-targets { min-width: 0; margin: 0 0 20px; padding: 0; border: 0; }
 .hero-targets legend { margin-bottom: 9px; color: var(--subtle); font-size: .62rem; font-weight: 750; letter-spacing: .1em; text-transform: uppercase; }
 .hero-targets__grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; }

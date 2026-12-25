@@ -8,7 +8,7 @@ const registry = useRegistry()
 const visiblePlugins = computed(() => catalogVisiblePlugins(registry.plugins))
 const reviewedCount = computed(() => visiblePlugins.value.filter(plugin => plugin.trust_state !== 'conformant_unreviewed').length)
 const discoveryCount = computed(() => visiblePlugins.value.length - reviewedCount.value)
-const { current, expired, published } = useDirectoryStatus()
+const { current, published } = useDirectoryStatus()
 const { asset, repositoryUrl } = useSite()
 const preferredDemoNames = ['chrome-devtools', 'context7', 'cloudflare-docs', 'agent-code-navigator']
 const demoPlugin = computed(() => {
@@ -32,7 +32,6 @@ const heroTargetOptions = computed(() => clients.map(client => ({
   disabled: !demoPlugin.value.client_support.clients.includes(client.id),
   description: (() => {
     if (!published.value) return 'Unavailable: review data is not installation authority'
-    if (expired.value) return 'Unavailable: signed Directory snapshot expired'
     const target = expectedDistribution(demoPlugin.value, [client.id])?.targets.find(item => item.client === client.id)
     if (client.id === 'chatgpt') return target?.app_binding ? 'Verified connection; finish setup in ChatGPT' : 'Not available for ChatGPT'
     if (target) return deliveryLabel(target.delivery)
@@ -126,13 +125,13 @@ useHead({ link: [{ rel: 'canonical', href: `${useRuntimeConfig().public.siteUrl}
                   <span class="hero-quick-start__number hero-quick-start__number--run">2</span>
                   <span class="hero-quick-start__label"><strong>Copy and run</strong><small>{{ heroPluginName }}</small></span>
                   <CommandSnippet v-if="heroCommand" :command="heroCommand" kind="add" inline />
-                  <p v-else class="install-panel__notice" role="status"><strong>Command unavailable{{ expired ? ': stale Directory' : !published ? ': review preview' : '' }}.</strong> {{ expired ? 'Browse historical package information while a fresh signed snapshot is published.' : !published ? 'Production commands require a published signed Directory snapshot.' : heroResolution.unavailable_reason }}</p>
+                  <p v-else class="install-panel__notice" role="status"><strong>Command unavailable{{ !published ? ': review preview' : '' }}.</strong> {{ !published ? 'Production commands require a published signed Directory snapshot.' : heroResolution.unavailable_reason }}</p>
                 </li>
               </ol>
               <div class="hero-quick-start__footer">
                 <p><span aria-hidden="true">✓</span> Incompatible agents are skipped</p>
-                <p v-if="!heroAutoDetect && heroResolution.fallback_reason && !expired">{{ heroResolution.fallback_reason }}</p>
-                <p v-else-if="!heroAutoDetect && heroResolution.unavailable_reason && !expired">{{ heroResolution.unavailable_reason }}</p>
+                <p v-if="!heroAutoDetect && heroResolution.fallback_reason">{{ heroResolution.fallback_reason }}</p>
+                <p v-else-if="!heroAutoDetect && heroResolution.unavailable_reason">{{ heroResolution.unavailable_reason }}</p>
               </div>
             </div>
           </div>

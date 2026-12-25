@@ -144,8 +144,7 @@ def load_published_community_plugins(budget, *, fetch=fetch_community, trusted_k
     require(snapshot["sequence"] == pointer["sequence"] and
             snapshot["search_projection"]["path"] == pointer["search_path"], "Discovery pointer identity differs")
     current = current or datetime.now(timezone.utc)
-    require(parse_timestamp(snapshot["generated_at"], "Discovery generated_at") <= current <
-            parse_timestamp(snapshot["expires_at"], "Discovery expires_at"), "Discovery snapshot is outside its validity window")
+    require(parse_timestamp(snapshot["generated_at"], "Discovery generated_at") <= current, "Discovery snapshot is from the future")
     plugins = [{"name": "community:" + sha256_digest(canonical_json([row["repository"], row["package_path"]]))[7:39],
                 "components": [key for key, count in row["components"].items() if count],
                 "expected_skills": row["components"]["skills"], "available": row["availability"] == "available",
@@ -211,8 +210,7 @@ def load_published_plugins(budget, *, fetch=fetch_directory, trusted_keys=DIRECT
     validate_snapshot_semantics(snapshot)
     require(snapshot["sequence"] == envelope["sequence"] == pointer["sequence"], "Directory sequence mismatch")
     current = current or datetime.now(timezone.utc)
-    require(parse_timestamp(snapshot["generated_at"], "Directory generated_at") <= current <
-            parse_timestamp(snapshot["expires_at"], "Directory expires_at"), "Directory snapshot is outside its validity window")
+    require(parse_timestamp(snapshot["generated_at"], "Directory generated_at") <= current, "Directory snapshot is from the future")
     return published_plugin_sources(snapshot), {"state": "resolved", "reason": None, "sequence": snapshot["sequence"],
         "source_commit": snapshot["source_commit"], "snapshot_digest": sha256_digest(body)}
 

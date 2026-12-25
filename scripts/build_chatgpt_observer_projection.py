@@ -217,7 +217,6 @@ def verified_snapshot(feed: Path, trusted_keys: Path, now: str, minimum_sequence
     require(snapshot["sequence"] == envelope["sequence"] == latest["sequence"], "Directory artifact sequence mismatch")
     moment = parse_timestamp(now, "now")
     require(moment >= parse_timestamp(snapshot["generated_at"], "generated_at"), "Directory snapshot is not yet valid")
-    require(moment < parse_timestamp(snapshot["expires_at"], "expires_at"), "Directory snapshot is expired")
     return snapshot, sha256_digest(snapshot_body)
 
 

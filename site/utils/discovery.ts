@@ -192,9 +192,7 @@ export async function verifyDiscovery(
     if (canonicalJSON(compact, 'Discovery') !== canonicalJSON(search.records[index], 'Discovery')) throw new Error('Discovery search record mismatch')
   }
   const generated = parseUTCTimestamp(snapshot.generated_at, 'Discovery')
-  const expires = parseUTCTimestamp(snapshot.expires_at, 'Discovery')
   if (now.getTime() < generated.getTime()) throw new Error('Discovery local clock is before generation time')
-  if (now.getTime() >= expires.getTime()) throw new Error('Discovery snapshot is stale')
   return { pointer, envelope, snapshot, search, bytes, etags, source: 'cache' }
 }
 

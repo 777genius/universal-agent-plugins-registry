@@ -56,7 +56,7 @@ describe('focused catalog accessibility contract', () => {
     assert.match(layout, /Pull request preview/)
   })
 
-  it('keeps the public homepage human-readable while preserving stale safety', () => {
+  it('keeps the public homepage human-readable while preserving preview safety', () => {
     const home = source('../pages/index.vue')
     const layout = source('../layouts/default.vue')
     const card = source('../components/PluginCard.vue')
@@ -66,7 +66,6 @@ describe('focused catalog accessibility contract', () => {
     assert.doesNotMatch(layout, /Signed Directory snapshot \{\{/)
     assert.doesNotMatch(card, /Immutable commit|Manifest/)
     assert.match(card, /stars on repo/)
-    assert.match(layout, /Plugin updates are temporarily paused/)
   })
 
   it('keeps the hero focused and gives every catalog filter a semantic icon', () => {
@@ -98,13 +97,13 @@ describe('focused catalog accessibility contract', () => {
     assert.doesNotMatch(home, />Install Context7 for/)
   })
 
-  it('gates install candidates and copy actions on a current published snapshot', () => {
+  it('gates install candidates and copy actions on a published snapshot', () => {
     const status = source('../composables/useDirectoryStatus.ts')
     const home = source('../pages/index.vue')
     const card = source('../components/PluginCard.vue')
     const panel = source('../components/InstallPanel.vue')
     const detail = source('../pages/plugins/[slug].vue')
-    assert.match(status, /registry\.data_source === 'published_snapshot' && !directoryIsExpired/)
+    assert.match(status, /registry\.data_source === 'published_snapshot'/)
     assert.match(home, /!current\.value.*pluginCommands/)
     assert.match(card, /current\.value \? resolution\.value\.distribution : undefined/)
     assert.match(panel, /current\.value && targets\.value\.length && \(autoDetect\.value \|\| hasCompleteSource\.value\) \? pluginCommands/)

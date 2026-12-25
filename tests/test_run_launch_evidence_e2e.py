@@ -2172,7 +2172,7 @@ with tempfile.TemporaryDirectory() as temporary:
                     PUBLICATION / "trusted-keys.json",
                 )
 
-    def test_signed_directory_fixture_rejects_expired_and_not_yet_valid_snapshots(self) -> None:
+    def test_signed_directory_fixture_ignores_age_and_rejects_not_yet_valid_snapshots(self) -> None:
         arguments = (
             "https://directory.example.test/registry/",
             PUBLICATION / "snapshot.json",
@@ -2181,8 +2181,7 @@ with tempfile.TemporaryDirectory() as temporary:
         )
         expired = datetime(2026, 9, 19, tzinfo=timezone.utc)
         with mock.patch.object(e2e, "current_utc", return_value=expired):
-            with self.assertRaisesRegex(ValueError, "Directory snapshot is expired"):
-                e2e.validated_directory_environment(*arguments)
+            e2e.validated_directory_environment(*arguments)
         early = datetime(2026, 8, 19, 23, 59, 59, tzinfo=timezone.utc)
         with mock.patch.object(e2e, "current_utc", return_value=early):
             with self.assertRaisesRegex(ValueError, "Directory snapshot is not yet valid"):

@@ -10,7 +10,7 @@ import { pluginCommands } from '~/utils/commands'
 
 const props = defineProps<{ plugin: RegistryPlugin }>()
 const { asset, pluginIcon } = useSite()
-const { current, expired, published } = useDirectoryStatus()
+const { current, published } = useDirectoryStatus()
 const isDiscovered = computed(() => props.plugin.trust_state === 'conformant_unreviewed')
 const availableClients = computed(() => clients.filter(client => props.plugin.client_support.clients.includes(client.id)))
 const initialTarget = availableClients.value.find(client => client.id === 'cursor')?.id ?? availableClients.value[0]?.id
@@ -40,7 +40,6 @@ const targetOptions = computed(() => clients.map(client => ({
   description: (() => {
     if (isDiscovered.value) return props.plugin.discovery?.availability === 'available' ? 'Checked again before installation' : 'Unavailable at its indexed source'
     if (!published.value) return 'Unavailable: review data is not installation authority'
-    if (expired.value) return 'Unavailable: signed Directory snapshot expired'
     const source = expectedDistribution(props.plugin, [client.id])
     const target = source?.targets.find(item => item.client === client.id)
     if (client.id === 'chatgpt') return target?.app_binding ? 'Verified connection; finish setup in ChatGPT' : 'Not available for ChatGPT'
@@ -83,7 +82,7 @@ function updateAutoDetect(value: boolean) {
 
 <template>
   <article class="plugin-card" :class="{ 'plugin-card--expanded': installExpanded }">
-    <span v-if="!isDiscovered" class="plugin-card__ribbon" :class="{ 'plugin-card__ribbon--muted': !canInstall && !installerAvailable }">{{ canInstall || installerAvailable ? 'Reviewed plugin' : expired ? 'Temporarily paused' : !published ? 'Preview only' : 'Not available' }}</span>
+    <span v-if="!isDiscovered" class="plugin-card__ribbon" :class="{ 'plugin-card__ribbon--muted': !canInstall && !installerAvailable }">{{ canInstall || installerAvailable ? 'Reviewed plugin' : !published ? 'Preview only' : 'Not available' }}</span>
     <div class="plugin-card__identity" :class="{ 'plugin-card__identity--no-icon': !iconURL, 'plugin-card__identity--with-ribbon': !isDiscovered }">
       <span v-if="iconURL" class="plugin-card__icon"><img :src="iconURL" alt="" width="32" height="32" loading="lazy" /></span>
       <div class="plugin-card__identity-copy">
@@ -114,7 +113,7 @@ function updateAutoDetect(value: boolean) {
       >
         Install
       </button>
-      <span v-else class="plugin-card__unavailable">{{ isDiscovered ? 'Unavailable at its indexed source; no install command is generated.' : expired ? 'Commands disabled because the Directory is temporarily stale.' : !published ? 'Commands disabled in preview.' : installerOverride ? 'Installs with its own installer; no universal CLI command is generated.' : resolution.unavailable_reason }}</span>
+      <span v-else class="plugin-card__unavailable">{{ isDiscovered ? 'Unavailable at its indexed source; no install command is generated.' : !published ? 'Commands disabled in preview.' : installerOverride ? 'Installs with its own installer; no universal CLI command is generated.' : resolution.unavailable_reason }}</span>
       <a v-if="installerOverride && !canInstall && !isDiscovered" class="plugin-card__vendor-install" :href="installerOverride.url" target="_blank" rel="noreferrer">{{ installerOverride.label }} ↗</a>
       </div>
       <Transition name="plugin-install">

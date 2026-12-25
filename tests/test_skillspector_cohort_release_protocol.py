@@ -195,20 +195,16 @@ class CohortReleaseTests(unittest.TestCase):
         with self.assertRaises(PublicationError):
             self.verify(snapshot, tampered_envelope, previous)
 
-    def test_valid_registered_key_cannot_sign_unverified_candidate_or_expiry(self):
+    def test_valid_registered_key_cannot_sign_unverified_candidate(self):
         snapshot, _, previous = self.fixture()
         changed = copy.deepcopy(snapshot)
         changed["candidate"]["records"][0]["source"]["content_digest"] = "sha256:" + "0" * 64
-        expired = copy.deepcopy(snapshot)
-        expired["expires_at"] = "2026-11-05T12:10:00Z"
-        for value in (changed, expired):
-            with self.subTest(kind=value["expires_at"]), \
-                 mock.patch.object(skillspector_candidate_signature,
-                                   "load_verified_previous", return_value=previous), \
-                 self.assertRaises(PublicationError):
-                release.sign_release(
-                    value, KEYS, KEY_ID, SEED, Path("/synthetic-v3"),
-                    lambda: value["signed_sources"], now=NOW)
+        with mock.patch.object(skillspector_candidate_signature,
+                               "load_verified_previous", return_value=previous), \
+             self.assertRaises(PublicationError):
+            release.sign_release(
+                changed, KEYS, KEY_ID, SEED, Path("/synthetic-v3"),
+                lambda: changed["signed_sources"], now=NOW)
 
     def test_signer_requires_independent_fresh_signed_feed_readback(self):
         snapshot, _, previous = self.fixture()

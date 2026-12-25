@@ -711,12 +711,6 @@ export function expectedDistribution(plugin: RegistryPlugin, targets: readonly C
   return resolveDistribution(plugin, targets).distribution
 }
 
-export function directoryIsExpired(registry: Pick<RegistryIndex, 'data_source' | 'expires_at'>, now = Date.now()): boolean {
-  if (registry.data_source !== 'published_snapshot' || !registry.expires_at) return false
-  const expiry = parseRFC3339Instant(registry.expires_at, 'Directory expires_at')
-  return now >= expiry.epochSeconds * 1000 + Number(`0.${expiry.fraction || '0'}`) * 1000
-}
-
 export function deliveryLabel(delivery: ReleaseTarget['delivery']): string {
   if (delivery === 'managed') return 'Managed install'
   if (delivery === 'prepared') return 'Prepared; client import remains'

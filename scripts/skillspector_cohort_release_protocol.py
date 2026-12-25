@@ -130,7 +130,7 @@ def build_release(
     expires = parse_timestamp(expires_at, "cohort expires_at")
     current = datetime.now(timezone.utc) if now is None else now
     require(current.tzinfo is not None and created <= current + timedelta(minutes=5)
-            and current < expires and timedelta(0) < expires - created <= MAX_LIFETIME,
+            and timedelta(0) < expires - created <= MAX_LIFETIME,
             "release time or validity window is invalid")
     value = {
         "schema_version": 1, "kind": RELEASE_KIND,

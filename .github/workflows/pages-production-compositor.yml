@@ -95,8 +95,7 @@ jobs:
           python3 trusted-source/scripts/verify_directory_publication.py \
             --feed production-pages-tree/registry/schemas/1 \
             --trusted-keys trusted-source/registry/publication/trusted-keys.json \
-            --minimum-sequence "${sequence}" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --allow-expired-ledger
+            --minimum-sequence "${sequence}" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           test -f ledger/discovery/latest.json
           python3 trusted-source/scripts/verify_discovery_index.py \
             --feed ledger/discovery \
@@ -144,7 +143,7 @@ jobs:
             --feed production-pages-tree/registry/schemas/1 \
             --trusted-keys trusted-source/registry/publication/trusted-keys.json \
             --minimum-sequence "${sequence}" \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --allow-expired-ledger
+            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       - name: Deploy only the freshly rechecked composition
         id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0

@@ -36,7 +36,6 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
         parser.add_argument("--trusted-keys", type=Path, required=True)
     parser.add_argument("--now", required=True)
     parser.add_argument("--minimum-sequence", type=parse_public_sequence, default=1)
-    parser.add_argument("--allow-expired-ledger", action="store_true", help="publisher recovery and site deployment; never client eligibility")
     args = parser.parse_args()
     try:
         minimum_sequence = require_public_sequence(args.minimum_sequence, "minimum sequence")
@@ -71,10 +70,7 @@ def main(*, feed: DirectoryFeedContract = LEGACY_FEED) -> int:
         require(snapshot["sequence"] >= minimum_sequence, f"snapshot sequence {snapshot['sequence']} is below local floor {minimum_sequence}")
         now = parse_timestamp(args.now, "now")
         generated = parse_timestamp(snapshot["generated_at"], "generated_at")
-        expires = parse_timestamp(snapshot["expires_at"], "expires_at")
         require(now >= generated, "snapshot is not yet valid; check the local clock")
-        if not args.allow_expired_ledger:
-            require(now < expires, "snapshot is expired; short-name resolution is unavailable")
         print(f"valid directory snapshot sequence {snapshot['sequence']}")
         return 0
     except (OSError, PublicationError, KeyError, TypeError, ValueError) as error:
