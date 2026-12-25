@@ -9,6 +9,8 @@
 /tests/e2e/results/chatgpt-*.json @777genius
 /scripts/*directory_publication.py @777genius
 /scripts/directory_publication_cas.py @777genius
+/scripts/directory_snapshot.py @777genius
+/scripts/publish_directory.py @777genius
 /schemas/directory-*.schema.json @777genius
 /.github/workflows/directory-publication.yml @777genius
 /.github/workflows/validate.yml @777genius
@@ -27,4 +29,5 @@
 /scripts/validate_catalog.py @777genius
 /tests/test_directory_publication.py @777genius
 /tests/test_directory_publication_cas.py @777genius
+/tests/test_publish_directory.py @777genius
 /tests/test_workflow_contracts.py @777genius
