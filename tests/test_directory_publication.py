@@ -1818,8 +1818,8 @@ class PublicationWorkflowTests(unittest.TestCase):
         self.assertIn("needs.materialize_site.outputs.ledger_commit", text)
         pages = yaml.load((ROOT / ".github" / "workflows" / "pages-production-compositor.yml").read_text(), Loader=yaml.BaseLoader)
         marker_steps = pages["jobs"]["record_production_marker"]["steps"]
-        receipt_step = next(step for step in marker_steps if step.get("name") == "Require exact successful Pages deployment receipt")
-        self.assertIn("git -C exact-pages-tree rev-parse HEAD", receipt_step["run"])
+        marker_step = next(step for step in marker_steps if step.get("id") == "marker")
+        self.assertIn("git -C exact-pages-tree rev-parse HEAD", marker_step["run"])
         exact_gate = workflow["jobs"]["gate_exact_staged_publication"]
         gate_step = next(step for step in exact_gate["steps"] if step.get("name") == "Verify staged bytes and immutable identity before promotion")
         self.assertEqual(exact_gate["needs"], ["sign", "materialize_site"])
