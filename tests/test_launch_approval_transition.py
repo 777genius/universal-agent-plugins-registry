@@ -7,8 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLICATION = ROOT / "registry" / "publication"
@@ -131,50 +129,6 @@ class LaunchApprovalTransitionTests(unittest.TestCase):
         with self.subTest("cross environment"):
             with self.assertRaisesRegex(launch_approval.InvalidLaunchApproval, "environment differs"):
                 self._validate(self.m2, self.m1, environment="staging")
-
-    def test_workflow_has_no_higher_sequence_skip_around_marker_gate(self) -> None:
-        workflow = yaml.load(
-            (ROOT / ".github/workflows/directory-publication.yml").read_text(),
-            Loader=yaml.BaseLoader,
-        )
-        jobs = workflow["jobs"]
-        self.assertEqual(jobs["record_launch_approval"]["environment"], "directory-publication")
-        self.assertIn("needs.prepare.outputs.launch_approved == 'false'", jobs["record_launch_approval"]["if"])
-        self.assertIn("needs.prepare.outputs.launch_approved == 'true'", jobs["gate_launch_approval"]["if"])
-        self.assertNotIn("needs.sign.outputs.sequence", jobs["record_launch_approval"]["if"])
-        self.assertNotIn("needs.sign.outputs.sequence", jobs["gate_launch_approval"]["if"])
-        marker_jobs = yaml.safe_dump({
-            "record": jobs["record_launch_approval"],
-            "gate": jobs["gate_launch_approval"],
-        })
-        marker_commands = "\n".join(
-            step.get("run", "")
-            for name in ("record_launch_approval", "gate_launch_approval")
-            for step in jobs[name]["steps"]
-        )
-        self.assertIn("actions/download-artifact", marker_jobs)
-        self.assertNotIn("pull_request", marker_jobs)
-        self.assertIn("directory_publication_cas.py evidence-publish", marker_commands)
-        self.assertIn('--approval-tag "${marker_ref}"', marker_commands)
-        self.assertIn('--ledger-old "${EXPECTED_LEDGER_COMMIT}"', marker_commands)
-        self.assertIn("required_stable_launch_evidence", jobs["record_launch_approval"]["needs"])
-        self.assertIn("record_launch_approval", jobs["gate_launch_approval"]["needs"])
-        self.assertIn("needs.record_launch_approval.result == 'success'", jobs["gate_launch_approval"]["if"])
-        intent = jobs["promotion_intent"]
-        self.assertEqual(
-            set(intent["needs"]),
-            {"sign", "materialize_site", "gate_exact_staged_publication", "required_catalog_readiness"},
-        )
-        self.assertEqual(intent["environment"], "directory-publication")
-        self.assertIn("inputs.publication_mode != 'account-runtime-evidence'", intent["if"])
-        self.assertIn("needs.gate_exact_staged_publication.result == 'success'", intent["if"])
-        self.assertIn("needs.required_catalog_readiness.result == 'success'", intent["if"])
-        self.assertIn("needs.required_catalog_readiness.outputs.run_attempt == github.run_attempt", intent["if"])
-        self.assertNotIn("required_stable_launch_evidence", intent["if"])
-        self.assertEqual(jobs["deploy"]["needs"], ["promotion_intent"])
-        self.assertEqual(jobs["deploy"]["if"], "${{ needs.promotion_intent.result == 'success' }}")
-        self.assertEqual(jobs["deploy"]["uses"], "./.github/workflows/pages-production-compositor.yml")
-
 
 if __name__ == "__main__":
     unittest.main()

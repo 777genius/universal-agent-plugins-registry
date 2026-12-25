@@ -6,7 +6,6 @@ import hashlib
 import importlib.util
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -56,102 +55,15 @@ class WorkflowContractTests(unittest.TestCase):
     def test_registry_landing_redirect_is_finalized_before_artifact_hashing(self) -> None:
         build = load(DIRECTORY_PUBLICATION)["jobs"]["build_site"]
         steps = build["steps"]
-        generate = next(step for step in steps if step.get("name") == "Generate from the exact signed snapshot")
+        generate = next(step for step in steps if step.get("name") == "Generate the site")
         command = "node scripts/finalize-registry-landing.mjs"
-        guard_start = (
-            "if test -L scripts/finalize-registry-landing.mjs || "
-            "test -e scripts/finalize-registry-landing.mjs; then"
-        )
-        lines = generate["run"].splitlines()
-        start = lines.index(guard_start)
-        end = next(index for index in range(start + 1, len(lines)) if lines[index] == "fi")
-        guard = "\n".join(lines[start:end + 1])
-        self.assertIn("test -f scripts/finalize-registry-landing.mjs", guard)
-        self.assertIn("test ! -L scripts/finalize-registry-landing.mjs", guard)
-        self.assertIn(command, guard)
         self.assertGreater(generate["run"].index(command), generate["run"].index("pnpm check:generated"))
-        artifact = next(step for step in steps if step.get("id") == "artifact")
-        self.assertLess(steps.index(generate), steps.index(artifact))
+        archive = next(step for step in steps if step.get("id") == "archive")
+        self.assertLess(steps.index(generate), steps.index(archive))
         pr_steps = load(PAGES)["jobs"]["build"]["steps"]
         finalizer = next(step for step in pr_steps if step.get("run") == command)
         browser = next(step for step in pr_steps if step.get("run") == "pnpm test:browser")
         self.assertGreater(pr_steps.index(finalizer), pr_steps.index(browser))
-
-    def test_registry_landing_finalizer_guard_is_backward_compatible_and_fail_closed(self) -> None:
-        build = load(DIRECTORY_PUBLICATION)["jobs"]["build_site"]
-        generate = next(
-            step for step in build["steps"]
-            if step.get("name") == "Generate from the exact signed snapshot"
-        )
-        lines = generate["run"].splitlines()
-        start = next(index for index, line in enumerate(lines) if line.startswith("if test -L scripts/"))
-        end = next(index for index in range(start + 1, len(lines)) if lines[index] == "fi")
-        guard = "\n".join(lines[start:end + 1])
-
-        def execute(setup) -> subprocess.CompletedProcess[str]:
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                scripts = root / "scripts"
-                scripts.mkdir()
-                setup(scripts / "finalize-registry-landing.mjs")
-                return subprocess.run(
-                    ["bash", "-e", "-c", guard],
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-
-        def create_symlink(path: Path) -> None:
-            target = path.parent / "target.mjs"
-            target.write_text("process.exit(0)\n")
-            path.symlink_to(target)
-
-        cases = {
-            "missing": (lambda _path: None, True),
-            "regular": (lambda path: path.write_text("process.exit(0)\n"), True),
-            "directory": (lambda path: path.mkdir(), False),
-            "symlink": (create_symlink, False),
-            "dangling-symlink": (lambda path: path.symlink_to(path.parent / "missing.mjs"), False),
-            "fifo": (lambda path: os.mkfifo(path), False),
-            "node-failure": (lambda path: path.write_text("process.exit(7)\n"), False),
-        }
-        for name, (setup, succeeds) in cases.items():
-            with self.subTest(name=name):
-                result = execute(setup)
-                self.assertEqual(result.returncode == 0, succeeds, result.stderr)
-
-    def test_catalog_gate_is_fresh_per_publication_and_has_no_skip_bypass(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        gate = workflow["jobs"]["required_catalog_readiness"]
-        intent = workflow["jobs"]["promotion_intent"]
-        deploy = workflow["jobs"]["deploy"]
-        self.assertEqual(gate["uses"], "./.github/workflows/catalog-publication-readiness.yml")
-        self.assertEqual(set(gate["needs"]), {"sign", "materialize_site", "gate_exact_staged_publication"})
-        self.assertEqual(gate["with"], {
-            "publication_id": "${{ needs.sign.outputs.publication_id }}",
-            "sequence": "${{ needs.sign.outputs.sequence }}",
-            "snapshot_digest": "${{ needs.sign.outputs.snapshot_digest }}",
-            "source_sha": "${{ needs.sign.outputs.marker_commit }}",
-            "workflow_sha": "${{ github.sha }}",
-            "signed_ledger_sha": "${{ needs.materialize_site.outputs.signed_commit }}",
-            "materialized_ledger_sha": "${{ needs.materialize_site.outputs.publication_commit }}",
-            "baseline_ledger_sha": "${{ needs.gate_exact_staged_publication.outputs.baseline_ledger_commit }}",
-        })
-        self.assertNotIn("launch_approved", gate["if"] + intent["if"])
-        self.assertNotIn("gate_launch_approval", intent["needs"])
-        self.assertNotIn("skipped", intent["if"])
-        self.assertNotIn("||", intent["if"])
-        self.assertIn("needs.required_catalog_readiness.outputs.run_attempt == github.run_attempt", intent["if"])
-        for job in ("sign", "materialize_site", "gate_exact_staged_publication", "required_catalog_readiness"):
-            self.assertIn(f"needs.{job}.result == 'success'", intent["if"])
-        self.assertEqual(deploy["needs"], ["promotion_intent"])
-        exact = workflow["jobs"]["gate_exact_staged_publication"]
-        baseline = next(step for step in exact["steps"] if step.get("id") == "baseline")
-        self.assertIn("production-marker.json", baseline["run"])
-        self.assertIn("bootstrap_materialized_commit", baseline["run"])
-        self.assertIn('merge-base --is-ancestor "$baseline" "$SIGNED_LEDGER_COMMIT"', baseline["run"])
-        self.assertNotIn("HEAD^", baseline["run"])
 
     def test_catalog_producer_and_attester_have_separate_credential_boundaries(self) -> None:
         workflow = load(CATALOG_READINESS)
@@ -184,44 +96,6 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(set(verifier["needs"]), {"produce", "attest"})
         self.assertIn("needs.produce.result == 'success'", verifier["if"])
         self.assertIn("needs.attest.result == 'success'", verifier["if"])
-
-    def test_production_baseline_distinguishes_missing_marker_from_remote_failure(self) -> None:
-        job = load(DIRECTORY_PUBLICATION)["jobs"]["gate_exact_staged_publication"]
-        body = next(step["run"] for step in job["steps"] if step.get("id") == "baseline")
-        stub = '''git() {
-          if test "$3" = ls-remote; then
-            case "$REMOTE_CASE" in
-              absent) return 0 ;;
-              present) printf '%s\\t%s\\n' "$REMOTE_SHA" "$6"; return 0 ;;
-              failed) return 128 ;;
-              failed_with_output) printf '%s\\t%s\\n' "$REMOTE_SHA" "$6"; return 128 ;;
-            esac
-          fi
-          return 0
-        }
-        '''
-        for remote_case, expected in (("absent", "a" * 40), ("present", "b" * 40), ("failed", None), ("failed_with_output", None)):
-            with self.subTest(remote_case=remote_case), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                marker_root = root / "trusted-source/registry/publication"
-                marker_root.mkdir(parents=True)
-                (marker_root / "production-marker.json").write_text(json.dumps({
-                    "marker_ref": "refs/tags/directory-publication-schema-1-production",
-                    "bootstrap_materialized_commit": "a" * 40,
-                }))
-                output = root / "output"
-                environment = {
-                    "PATH": os.environ["PATH"], "REMOTE_CASE": remote_case, "REMOTE_SHA": "b" * 40,
-                    "SIGNED_LEDGER_COMMIT": "c" * 40, "GITHUB_OUTPUT": str(output),
-                }
-                result = subprocess.run(["bash", "-e", "-c", stub + body], cwd=root, env=environment, capture_output=True)
-                if expected is None:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(output.exists())
-                    self.assertIn(b"Cannot authenticate", result.stderr)
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr.decode())
-                    self.assertEqual(output.read_text(), f"commit={expected}\n")
 
     def test_catalog_isolation_is_required_on_matching_linux_ci_and_producer_runners(self) -> None:
         producer = load(CATALOG_READINESS)["jobs"]["produce"]
@@ -408,7 +282,6 @@ sys.modules['catalog_process_isolation']=module
         self.assertIn('--binary "$RUNNER_TEMP/release/agentplugins_${AGENTPLUGINS_VERSION}_linux_amd64"', producer)
         for retired in ("--managed-binary", "--project-binary", "PROJECT_CLI_", "release-managed", "release-project", "reviewed_release"):
             self.assertNotIn(retired, json.dumps(workflow))
-        self.assertIn("scripts/catalog_project_readiness.py", load(DIRECTORY_PUBLICATION)["on"]["push"]["paths"])
 
     def test_catalog_gate_attests_both_canonical_subjects_and_exact_oidc_invocation(self) -> None:
         workflow = load(CATALOG_READINESS)
@@ -441,15 +314,10 @@ sys.modules['catalog_process_isolation']=module
                         if step.get("name") == "Download and authenticate the exact released CLI before execution")
         self.assertEqual(re.findall(r"\b[0-9a-f]{64}\b", download["run"]), released_digests)
         self.assertIn('--source-digest "$AGENTPLUGINS_COMMIT" --deny-self-hosted-runners', download["run"])
-        compat_job = load(DIRECTORY_PUBLICATION)["jobs"]["gate_exact_staged_publication"]
-        compat = next(step for step in compat_job["steps"]
-                      if step.get("name") == "Prove compatibility with the exact released CLI")
-        self.assertEqual(compat["env"]["AGENTPLUGINS_VERSION"], workflow["env"]["AGENTPLUGINS_VERSION"])
-        self.assertEqual(compat["env"]["AGENTPLUGINS_COMMIT"], workflow["env"]["AGENTPLUGINS_COMMIT"])
-        self.assertEqual(re.findall(r"\b[0-9a-f]{64}\b", compat["run"]), released_digests)
-        self.assertIn("sha256sum --check checksums.txt --ignore-missing", compat["run"])
-        self.assertIn('assert manifest["commit"] == os.environ["AGENTPLUGINS_COMMIT"]', compat["run"])
-        self.assertIn('test "$("${binary}" version)" = "agentplugins ${AGENTPLUGINS_VERSION}"', compat["run"])
+        gate = next(step for step in load(DIRECTORY_PUBLICATION)["jobs"]["publish"]["steps"]
+                    if step.get("name") == "Gate with the released CLI as an unprivileged user")
+        self.assertEqual(gate["env"]["AGENTPLUGINS_VERSION"], readiness.CLI["version"])
+        self.assertEqual(gate["env"]["AGENTPLUGINS_DIGEST"], readiness.CLI["binary_digest"])
         self.assertEqual(workflow["env"]["SOURCE_POLICY_AGENTPLUGINS_VERSION"], "0.1.24")
         self.assertEqual(workflow["env"]["SOURCE_POLICY_AGENTPLUGINS_COMMIT"], "c78c79e44efd5ad07083d63436d9170b107df6cb")
         self.assertIn('ref: c78c79e44efd5ad07083d63436d9170b107df6cb', CATALOG_READINESS.read_text())
@@ -499,34 +367,6 @@ sys.modules['catalog_process_isolation']=module
         self.assertIn("for subject in catalog-readiness.json source-policy-conformance.json", gate)
         self.assertIn('echo "run_attempt=$GITHUB_RUN_ATTEMPT"', gate)
         self.assertEqual(workflow["on"]["workflow_call"]["outputs"]["run_attempt"]["value"], "${{ jobs.verify.outputs.run_attempt }}")
-
-    def test_account_runtime_mode_is_explicit_dispatch_exact_resume_and_cannot_deploy(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        mode = workflow["on"]["workflow_dispatch"]["inputs"]["publication_mode"]
-        self.assertEqual(mode["default"], "catalog")
-        self.assertEqual(mode["options"], ["catalog", "account-runtime-evidence"])
-        for name in ("required_stable_launch_evidence", "record_launch_approval", "gate_launch_approval"):
-            self.assertIn("github.event_name == 'workflow_dispatch'", workflow["jobs"][name]["if"])
-            self.assertIn("inputs.publication_mode == 'account-runtime-evidence'", workflow["jobs"][name]["if"])
-        self.assertIn("inputs.publication_mode != 'account-runtime-evidence'", workflow["jobs"]["promotion_intent"]["if"])
-        validator = workflow["jobs"]["authenticate-completed-state"]["steps"][0]
-        base_env = {
-            "PATH": os.environ["PATH"], "PUBLICATION_MODE": "account-runtime-evidence", "EVENT_NAME": "workflow_dispatch",
-            "RESUME_ID": "123", "RESUME_SEQUENCE": "19", "INITIALIZE_LEDGER": "false", "SUPERSEDE_ID": "", "SUPERSEDE_SEQUENCE": "",
-        }
-        cases = [({}, True), ({"PUBLICATION_MODE": "catalog", "RESUME_ID": "", "RESUME_SEQUENCE": ""}, True)]
-        cases.extend((changes, False) for changes in (
-            {"PUBLICATION_MODE": "unknown"}, {"EVENT_NAME": "push"}, {"EVENT_NAME": "schedule"},
-            {"RESUME_ID": ""}, {"RESUME_SEQUENCE": ""}, {"INITIALIZE_LEDGER": "true"},
-            {"SUPERSEDE_ID": "123"}, {"SUPERSEDE_SEQUENCE": "19"},
-        ))
-        for changes, expected in cases:
-            with self.subTest(changes=changes):
-                result = subprocess.run(["bash", "-e", "-c", validator["run"]], env={**base_env, **changes}, capture_output=True)
-                self.assertEqual(result.returncode == 0, expected)
-        # Existing post-promotion resume restriction is intentionally unchanged.
-        resume = next(step for step in workflow["jobs"]["prepare"]["steps"] if step.get("id") == "resume")
-        self.assertIn('test "${production_sequence}" -lt "${sequence}"', resume["run"])
 
     def test_catalog_verified_provenance_rejects_stale_forged_and_ambiguous_invocations(self) -> None:
         verifier = load(CATALOG_READINESS)["jobs"]["verify"]
@@ -626,26 +466,6 @@ sys.modules['catalog_process_isolation']=module
         self.assertIn("--schema-version 2", readiness_body)
         self.assertIn("two-lane-readiness-v2.schema.json", readiness_body)
 
-    def test_directory_completed_readiness_replay_uses_exact_authenticated_identity(self) -> None:
-        publication = load(DIRECTORY_PUBLICATION)
-        body = "\n".join(commands(job) for job in publication["jobs"].values() if "steps" in job)
-        invocation_pattern = re.compile(
-            r"python3 trusted-source/scripts/build_two_lane_readiness\.py(?:[^\n]*\\\n)*[^\n]*"
-        )
-        invocations = invocation_pattern.findall(body)
-        self.assertEqual(len(invocations), 1, "stale or duplicate production readiness invocation")
-        self.assertEqual(invocations[0], """python3 trusted-source/scripts/build_two_lane_readiness.py \\
-  --runtime launch-evidence/launch-evidence.json \\
-  --policy source-policy-evidence/source-policy-conformance.json \\
-  --uap-sha "${WORKFLOW_SOURCE_DIGEST}" \\
-  --directory-ledger-sha "${EXPECTED_LEDGER_COMMIT}" \\
-  --publication-id "${EXPECTED_PUBLICATION_ID}" \\
-  --publication-sequence "${EXPECTED_PUBLICATION_SEQUENCE}" \\
-  --publication-snapshot-digest "${EXPECTED_SNAPSHOT_DIGEST}" \\
-  --publication-source-commit "${EXPECTED_SOURCE_COMMIT}" \\
-  --schema-version 2 \\
-  --completed two-lane-readiness/two-lane-readiness.json""")
-
     def test_source_policy_transport_contains_no_released_executable(self) -> None:
         launch = load(LAUNCH)
         producer = launch["jobs"]["node22-npm-facade"]
@@ -663,7 +483,6 @@ sys.modules['catalog_process_isolation']=module
     def test_public_sequence_inputs_stay_canonical_strings_across_reusable_edges(self) -> None:
         launch = load(LAUNCH)
         live = load(LIVE)
-        publication = load(DIRECTORY_PUBLICATION)
         for workflow in (launch, live):
             for trigger in ("workflow_call", "workflow_dispatch"):
                 self.assertEqual(workflow["on"][trigger]["inputs"]["publication_sequence"]["type"], "string")
@@ -703,8 +522,6 @@ sys.modules['catalog_process_isolation']=module
             first = launch["jobs"][name]["steps"][0]
             self.assertEqual(first["env"]["PUBLICATION_SEQUENCE"], "${{ inputs.publication_sequence }}")
             self.assertNotIn("uses", first)
-        caller = publication["jobs"]["required_stable_launch_evidence"]["with"]["publication_sequence"]
-        self.assertEqual(caller, "${{ needs.sign.outputs.sequence }}")
         for path in (LAUNCH, LIVE, DIRECTORY_PUBLICATION):
             self.assertNotRegex(path.read_text(), r"fromJSON\([^)]*(?:publication|snapshot|release|sequence)")
 
@@ -1772,82 +1589,6 @@ sys.modules['catalog_process_isolation']=module
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(output.exists(), "failed lookup must not discard the resume input")
 
-    def test_directory_materialization_preserves_the_signed_auxiliary_feeds(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        materialize = workflow["jobs"]["materialize_site"]
-        body = commands(materialize)
-        self.assertIn("--exclude=/discovery --exclude=/security", body)
-        self.assertIn("diff --exit-code -- discovery", body)
-        self.assertIn("diff --exit-code -- security", body)
-        self.assertIn("diff --cached --exit-code -- discovery", body)
-        self.assertIn("diff --cached --exit-code -- security", body)
-        self.assertIn('[[ "${path}" == discovery/* || "${path}" == security/* ]]', body)
-        self.assertIn('"${EXISTING_MATERIALIZED_COMMIT}..${EXPECTED_LEDGER_HEAD}"', body)
-        self.assertLess(
-            body.index('if test -n "${EXISTING_MATERIALIZED_COMMIT}"'),
-            body.index("rsync -a --checksum --delete"),
-        )
-        self.assertIn("commit --allow-empty", body)
-        self.assertEqual(body.count("':!security'"), 1)
-
-    def test_directory_resume_preserves_feed_appends_and_reuses_signer_attempt_artifact(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        signer = workflow["jobs"]["sign"]
-        build = workflow["jobs"]["build_site"]
-        materialize = workflow["jobs"]["materialize_site"]
-        self.assertEqual(signer["outputs"]["signed_artifact_name"], "${{ steps.commit.outputs.signed_artifact_name }}")
-        upload = next(step for step in signer["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact"))
-        self.assertEqual(upload["with"]["name"], "${{ steps.commit.outputs.signed_artifact_name }}")
-        for job in (build, materialize):
-            download = next(
-                step for step in job["steps"]
-                if str(step.get("uses", "")).startswith("actions/download-artifact")
-                and step.get("with", {}).get("name") == "${{ needs.sign.outputs.signed_artifact_name }}"
-            )
-            self.assertEqual(download["if"], "inputs.resume_publication_id == ''")
-        push = next(
-            step["run"] for step in materialize["steps"]
-            if step.get("name") == "Publish the signed and materialized commits with exact CAS"
-        )
-        self.assertIn(
-            'if test -z "${EXISTING_MATERIALIZED_COMMIT}"; then\n'
-            '  git -C ledger diff --exit-code "${EXPECTED_LEDGER_COMMIT}" HEAD -- discovery security\n'
-            'fi', push,
-        )
-        self.assertIn("directory_publication_cas.py materialize-rebase-publish", push)
-
-    def test_directory_materialization_delete_semantics_keep_signed_feeds(self) -> None:
-        rsync = shutil.which("rsync")
-        if rsync is None:
-            self.skipTest("rsync is not installed")
-        body = commands(load(DIRECTORY_PUBLICATION)["jobs"]["materialize_site"])
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            generated = root / "generated"
-            ledger = root / "ledger"
-            generated.mkdir()
-            (ledger / "registry").mkdir(parents=True)
-            (ledger / "discovery").mkdir()
-            (ledger / "security").mkdir()
-            (generated / "index.html").write_text("new page\n")
-            (ledger / "index.html").write_text("old page\n")
-            stamp = 1_700_000_000
-            os.utime(generated / "index.html", (stamp, stamp))
-            os.utime(ledger / "index.html", (stamp, stamp))
-            (ledger / "stale.html").write_text("remove me\n")
-            (ledger / "registry" / "latest.json").write_text("directory\n")
-            (ledger / "discovery" / "latest.json").write_text("discovery\n")
-            (ledger / "security" / "latest.json").write_text("security\n")
-            command = next(shlex.split(line.strip()) for line in body.splitlines()
-                           if line.strip().startswith("rsync "))
-            subprocess.run([rsync, *command[1:-2], str(generated) + "/", str(ledger) + "/"],
-                           check=True)
-            self.assertEqual((ledger / "index.html").read_text(), "new page\n")
-            self.assertFalse((ledger / "stale.html").exists())
-            self.assertEqual((ledger / "registry" / "latest.json").read_text(), "directory\n")
-            self.assertEqual((ledger / "discovery" / "latest.json").read_text(), "discovery\n")
-            self.assertEqual((ledger / "security" / "latest.json").read_text(), "security\n")
-
     def test_security_index_binds_exact_discovery_subjects_and_preserves_directory(self) -> None:
         workflow = load(SECURITY_INDEX)
         self.assertNotIn("concurrency", workflow)
@@ -2595,7 +2336,6 @@ console.log(JSON.stringify(files));
         self.assertEqual(files["public-site.sha256"], hashlib.sha256(body.encode()).hexdigest() + "  public-site.json\n")
 
     def test_nested_launch_workflow_permissions_never_escalate(self) -> None:
-        publication = load(DIRECTORY_PUBLICATION)
         live = load(LIVE)
         launch = load(LAUNCH)
         expected = {
@@ -2604,9 +2344,7 @@ console.log(JSON.stringify(files));
             "contents": "read",
             "id-token": "write",
         }
-        publication_call = publication["jobs"]["required_stable_launch_evidence"]
         live_call = live["jobs"]["required-stable-launch-evidence"]
-        self.assertEqual(publication_call["permissions"], expected)
         self.assertEqual(live_call["permissions"], expected)
 
         permission_levels = {"none": 0, "read": 1, "write": 2}
@@ -2755,16 +2493,13 @@ console.log(JSON.stringify(files));
     def test_publication_identity_contract_matches_across_both_reusable_edges(self) -> None:
         launch = load(LAUNCH)
         live = load(LIVE)
-        publication = load(DIRECTORY_PUBLICATION)
         launch_inputs = launch["on"]["workflow_call"]["inputs"]
         live_inputs = live["on"]["workflow_call"]["inputs"]
         live_call = live["jobs"]["required-stable-launch-evidence"]["with"]
-        publication_call = publication["jobs"]["required_stable_launch_evidence"]["with"]
         expected = {"consent", *PUBLICATION_INPUTS, *CALLER_INPUTS}
         self.assertEqual(set(launch_inputs), expected)
         self.assertEqual(set(live_inputs), expected)
         self.assertEqual(set(live_call), expected)
-        self.assertEqual(set(publication_call), expected)
         for name, expected_type in PUBLICATION_INPUTS.items():
             with self.subTest(input=name):
                 self.assertEqual(launch_inputs[name]["required"], "true")
@@ -2776,132 +2511,10 @@ console.log(JSON.stringify(files));
             self.assertEqual(launch_inputs[name]["required"], "true")
             self.assertEqual(live_inputs[name]["required"], "true")
             self.assertEqual(live_call[name], "${{ inputs." + name + " }}")
-        self.assertEqual(publication_call["publication_id"], "${{ needs.sign.outputs.publication_id }}")
-        self.assertEqual(publication_call["publication_sequence"], "${{ needs.sign.outputs.sequence }}")
-        self.assertEqual(publication_call["publication_snapshot_digest"], "${{ needs.sign.outputs.snapshot_digest }}")
-        self.assertEqual(publication_call["publication_source_commit"], "${{ needs.sign.outputs.marker_commit }}")
-        self.assertEqual(publication_call["publication_ledger_commit"], "${{ needs.materialize_site.outputs.ledger_commit }}")
-
-    def test_directory_release_stages_exact_identity_before_reusable_gate_and_promotion(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        required = workflow["jobs"]["required_stable_launch_evidence"]
-        self.assertEqual(set(required["needs"]), {"prepare", "sign", "materialize_site", "gate_exact_staged_publication"})
-        self.assertEqual(required["uses"], "./.github/workflows/live-e2e.yml")
-        self.assertEqual(required["with"]["consent"], "true")
-        self.assertEqual(required["permissions"], {
-            "actions": "read",
-            "attestations": "write",
-            "contents": "read",
-            "id-token": "write",
-        })
-        exact = workflow["jobs"]["gate_exact_staged_publication"]
-        verify = next(step for step in exact["steps"] if step.get("name") == "Verify staged bytes and immutable identity before promotion")
-        self.assertEqual(exact["needs"], ["sign", "materialize_site"])
-        for field in (
-            "EXPECTED_SEQUENCE", "EXPECTED_SNAPSHOT_DIGEST", "EXPECTED_PUBLICATION_ID",
-            "EXPECTED_SOURCE_COMMIT", "EXPECTED_SIGNED_LEDGER_COMMIT",
-            "EXPECTED_LEDGER_HEAD", "EXPECTED_PUBLICATION_COMMIT",
-        ):
-            self.assertIn(field, verify["env"])
-        self.assertIn("raw.githubusercontent.com", verify["run"])
-        compatibility = next(
-            step for step in exact["steps"]
-            if step.get("name") == "Prove compatibility with the exact released CLI"
-        )
-        self.assertNotIn("EXPECTED_SOURCE_COMMIT", compatibility["env"])
-        self.assertEqual(
-            compatibility["env"]["EXPECTED_SNAPSHOT_DIGEST"],
-            "${{ needs.sign.outputs.snapshot_digest }}",
-        )
-        self.assertIn("verify_released_cli_directory_parity.py", compatibility["run"])
-        self.assertIn('--snapshot "${snapshot}"', compatibility["run"])
-        self.assertIn('--sequence "${EXPECTED_SEQUENCE}"', compatibility["run"])
-        self.assertIn('--snapshot-digest "${EXPECTED_SNAPSHOT_DIGEST}"', compatibility["run"])
-        self.assertIn("--product-id context7", compatibility["run"])
-        self.assertIn('"${run_root}/bin/cursor"', compatibility["run"])
-        self.assertIn('PATH="${run_root}/bin:${PATH}"', compatibility["run"])
-        self.assertNotIn('item["distribution_id"] == "777genius/context7"', compatibility["run"])
-        self.assertNotIn('result["revision"] == expected_source["revision"]', compatibility["run"])
-        intent = workflow["jobs"]["promotion_intent"]
-        self.assertEqual(set(intent["needs"]), {
-            "sign", "materialize_site", "gate_exact_staged_publication", "required_catalog_readiness",
-        })
-        intent_body = commands(intent)
-        self.assertIn("source-policy-conformance.json", intent_body)
-        self.assertIn("readiness-evidence/catalog-readiness.json\\nreadiness-evidence/source-policy-conformance.json", intent_body)
-        self.assertNotIn("find readiness-evidence -type f | wc -l", intent_body)
-        self.assertEqual(workflow["jobs"]["deploy"]["needs"], ["promotion_intent"])
-        self.assertEqual(workflow["jobs"]["deploy"]["uses"], "./.github/workflows/pages-production-compositor.yml")
-        production = workflow["jobs"]["observe_production_latest"]
-        self.assertIn("deploy", production["needs"])
-        self.assertNotIn("record_production_marker", workflow["jobs"])
-        self.assertNotIn("observe_production_latest", required["needs"])
-        self.assertIn("observe_production_latest.py", commands(production))
-        self.assertEqual(production["permissions"], {"contents": "read"})
-        self.assertIn(
-            "needs.deploy.outputs.directory_commit == needs.materialize_site.outputs.publication_commit",
-            production["if"],
-        )
-        self.assertIn("needs.deploy.outputs.marker_status != 'superseded'", production["if"])
-        superseded = workflow["jobs"]["report_superseded_directory"]
-        self.assertIn(
-            "needs.deploy.outputs.directory_commit != needs.materialize_site.outputs.publication_commit",
-            superseded["if"],
-        )
-        self.assertIn("needs.deploy.outputs.marker_status == 'superseded'", superseded["if"])
-        marker = load(PAGES_COMPOSITOR)["jobs"]["record_production_marker"]
-        self.assertEqual(marker["needs"], "compose")
-        self.assertEqual(marker["environment"], "directory-publication")
-        marker_body = commands(marker)
-        self.assertIn("directory_publication_cas.py production-publish", marker_body)
-        self.assertIn("production-marker.json", marker_body)
-        self.assertIn('--production-new "${EXPECTED_PRODUCTION_COMMIT}"', marker_body)
-        self.assertEqual(marker["outputs"]["status"],
-                         "${{ steps.marker.outputs.status }}")
-
-    def test_intent_rehash_accepts_exact_two_file_readiness_artifact_only(self) -> None:
-        intent = load(DIRECTORY_PUBLICATION)["jobs"]["promotion_intent"]
-        guard = next(line for line in commands(intent).splitlines()
-                     if "find readiness-evidence -mindepth 1" in line)
-        with tempfile.TemporaryDirectory() as directory:
-            artifact = Path(directory) / "readiness-evidence"
-            artifact.mkdir()
-            (artifact / "catalog-readiness.json").write_text("{}\n")
-            (artifact / "source-policy-conformance.json").write_text("{}\n")
-            def accepted() -> bool:
-                result = subprocess.run(["bash", "-e", "-c", guard], cwd=directory,
-                                        capture_output=True, text=True, check=False)
-                return result.returncode == 0
-            self.assertTrue(accepted())
-            (artifact / "extra.json").write_text("{}\n")
-            self.assertFalse(accepted())
-            (artifact / "extra.json").unlink()
-            (artifact / "source-policy-conformance.json").unlink()
-            self.assertFalse(accepted())
-
-    def test_account_runtime_ceremony_remains_separate_from_catalog_publication(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        prepare = workflow["jobs"]["prepare"]
-        launch_if = workflow["jobs"]["required_stable_launch_evidence"]["if"]
-        record_if = workflow["jobs"]["record_launch_approval"]["if"]
-        marker_if = workflow["jobs"]["gate_launch_approval"]["if"]
-        intent_if = workflow["jobs"]["promotion_intent"]["if"]
-        self.assertEqual(prepare["outputs"]["launch_approved"], "${{ steps.launch.outputs.approved }}")
-        launch_step = next(step for step in prepare["steps"] if step.get("id") == "launch")
-        self.assertIn("git ls-remote --refs origin", launch_step["run"])
-        self.assertIn("needs.prepare.outputs.launch_approved == 'false'", launch_if)
-        self.assertIn("needs.prepare.outputs.launch_approved == 'false'", record_if)
-        self.assertIn("needs.required_stable_launch_evidence.result == 'success'", record_if)
-        self.assertIn("needs.prepare.outputs.launch_approved == 'false'", marker_if)
-        self.assertIn("needs.record_launch_approval.result == 'success'", marker_if)
-        self.assertNotIn("needs.sign.outputs.sequence == '1'", launch_if + record_if + marker_if)
-        self.assertIn("needs.required_catalog_readiness.result == 'success'", intent_if)
-        self.assertNotIn("gate_launch_approval", intent_if)
 
     def test_launch_evidence_is_attested_then_persisted_by_exact_two_ref_cas(self) -> None:
         launch = load(LAUNCH)
         live = load(LIVE)
-        publication = load(DIRECTORY_PUBLICATION)
         enforced = launch["jobs"]["enforced-stable-gate"]
         observer = launch["jobs"]["protected-observer-inputs"]
         attester = launch["jobs"]["attest-stable-evidence"]
@@ -2980,119 +2593,6 @@ console.log(JSON.stringify(files));
             attestation_upload["with"]["path"],
             "attestation/github-attestation.jsonl",
         )
-        persist = publication["jobs"]["record_launch_approval"]
-        body = commands(persist)
-        self.assertIn("jsonschema==4.26.0", pinned_requirements(body))
-        self.assertNotIn("jsonschema==4.25.1", str(publication))
-        self.assertIn("materialize_launch_evidence.py verify-bundle", body)
-        self.assertIn("--verify-attestation", body)
-        self.assertEqual(body.count("--attestation-bundle launch-attestation/github-attestation.jsonl"), 2)
-        self.assertNotIn("GH_TOKEN", yaml.safe_dump(persist))
-        self.assertIn('--expected-run-attempt "${EXPECTED_EVIDENCE_RUN_ATTEMPT}"', body)
-        self.assertIn("materialize_launch_evidence.py commit", body)
-        self.assertIn("directory_publication_cas.py evidence-publish", body)
-        self.assertNotIn("ls-remote", body)
-        self.assertIn("validate_directory", (ROOT / "scripts/materialize_launch_evidence.py").read_text())
-        self.assertIn('--main-old "${EXPECTED_MAIN_PARENT}"', body)
-        self.assertIn('--ledger-old "${EXPECTED_LEDGER_COMMIT}"', body)
-        self.assertIn('--approval-tag "${marker_ref}"', body)
-
-    def test_staged_publication_resume_reuses_exact_signed_identity_without_signing(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        dispatch = workflow["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch["resume_publication_id"]["type"], "string")
-        self.assertEqual(dispatch["resume_sequence"]["type"], "string")
-        self.assertNotIn(
-            ".github/workflows/directory-publication.yml",
-            workflow["on"]["push"]["paths"],
-        )
-
-        prepare = workflow["jobs"]["prepare"]
-        resume = next(step for step in prepare["steps"] if step.get("id") == "resume")
-        guard = next(
-            step for step in prepare["steps"]
-            if step.get("name") == "Reject a new append while a signed sequence is still staged"
-        )
-        self.assertIn("resume_publication_id != ''", resume["if"])
-        self.assertIn("resume_publication_id == ''", guard["if"])
-        for required in (
-            "refs/tags/${tag_name}^{commit}",
-            "directory_publication_cas.py staged-lineage-verify",
-            'echo "ledger_head=${ledger_head}"',
-            "verify_directory_publication.py",
-            'test "${production_sequence}" -lt "${sequence}"',
-            'git merge-base --is-ancestor "${marker_commit}" "${SOURCE_HEAD}"',
-        ):
-            self.assertIn(required, resume["run"])
-        self.assertIn("use the explicit resume inputs", guard["run"])
-
-        signer = workflow["jobs"]["sign"]
-        for output in (
-            "ledger_commit", "materialized_ledger_commit", "ledger_head", "marker_commit",
-            "publication_id", "sequence", "snapshot_digest", "main_parent",
-        ):
-            self.assertIn("needs.prepare.outputs.resume_", signer["outputs"][output])
-        signing_step = next(step for step in signer["steps"] if step.get("id") == "signed")
-        publisher_step = next(step for step in workflow["jobs"]["materialize_site"]["steps"] if step.get("id") == "publisher")
-        self.assertEqual(signing_step["if"], "inputs.resume_publication_id == ''")
-        self.assertIn("DIRECTORY_PUBLISHER_APP_PRIVATE_KEY", str(publisher_step))
-        self.assertNotIn("DIRECTORY_PUBLISHER_APP_PRIVATE_KEY", str(signer))
-
-        persist = workflow["jobs"]["record_launch_approval"]
-        source_checkout = next(
-            step for step in persist["steps"]
-            if step.get("with", {}).get("path") == "trusted-source"
-        )
-        self.assertEqual(source_checkout["with"]["ref"], "${{ needs.sign.outputs.main_parent }}")
-        persist_body = commands(persist)
-        self.assertIn('--main-parent "${EXPECTED_MAIN_PARENT}"', persist_body)
-        self.assertIn('--main-old "${EXPECTED_MAIN_PARENT}"', persist_body)
-        self.assertIn('--approval-target "${EXPECTED_PUBLICATION_COMMIT}"', persist_body)
-        self.assertIn('--expected-publication-source-commit "${EXPECTED_SOURCE_COMMIT}"', persist_body)
-
-    def test_staged_publication_supersession_authenticates_then_appends_higher_sequence(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        dispatch = workflow["on"]["workflow_dispatch"]["inputs"]
-        self.assertEqual(dispatch["supersede_publication_id"]["type"], "string")
-        self.assertEqual(dispatch["supersede_sequence"]["type"], "string")
-
-        prepare = workflow["jobs"]["prepare"]
-        ledger = next(step for step in prepare["steps"] if step.get("id") == "ledger")
-        staged = next(step for step in prepare["steps"] if step.get("id") == "resume")
-        guard = next(
-            step for step in prepare["steps"]
-            if step.get("name") == "Reject a new append while a signed sequence is still staged"
-        )
-        candidate = next(step for step in prepare["steps"] if step.get("id") == "candidate")
-        self.assertIn("supersession are mutually exclusive", ledger["run"])
-        self.assertIn("supersede_publication_id and supersede_sequence must be supplied together", ledger["run"])
-        self.assertIn("supersede_publication_id != ''", staged["if"])
-        self.assertIn("supersede_publication_id == ''", guard["if"])
-        for exact_authentication in (
-            "refs/tags/${tag_name}^{commit}",
-            "directory_publication_cas.py staged-lineage-verify",
-            'test "$(python3 -c \'import json,sys; print(json.load(open(sys.argv[1]))["publication_id"])\' "${feed}/${snapshot_path}")" = "${REQUESTED_PUBLICATION_ID}"',
-            'test "${production_sequence}" -lt "${sequence}"',
-        ):
-            self.assertIn(exact_authentication, staged["run"])
-        self.assertIn("directory_staged_supersession.py", candidate["run"])
-        self.assertLess(
-            prepare["steps"].index(staged), prepare["steps"].index(candidate),
-            "stale or mismatched staged inputs must fail before candidate preparation",
-        )
-        self.assertLess(
-            prepare["steps"].index(candidate),
-            next(index for index, step in enumerate(prepare["steps"])
-                 if str(step.get("uses", "")).startswith("actions/upload-artifact")),
-            "unchanged supersession must fail before candidate upload or signing",
-        )
-
-        signer = workflow["jobs"]["sign"]
-        signing_step = next(step for step in signer["steps"] if step.get("id") == "signed")
-        publisher_step = next(step for step in workflow["jobs"]["materialize_site"]["steps"] if step.get("id") == "publisher")
-        self.assertEqual(signing_step["if"], "inputs.resume_publication_id == ''")
-        self.assertIn("DIRECTORY_PUBLISHER_APP_PRIVATE_KEY", str(publisher_step))
-        self.assertNotIn("DIRECTORY_PUBLISHER_APP_PRIVATE_KEY", str(signer))
 
     def test_protected_observer_preflights_oidc_claim_names_without_logging_token(self) -> None:
         workflow = load(LAUNCH)
@@ -3125,58 +2625,6 @@ console.log(JSON.stringify(files));
         self.assertIn("immutable_subject", body)
         self.assertNotIn("print(claims", body)
         self.assertNotIn("print(token", body)
-
-    def test_approved_refresh_skips_launch_but_keeps_exact_publication_gates(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        launch_if = workflow["jobs"]["required_stable_launch_evidence"]["if"]
-        marker_if = workflow["jobs"]["gate_launch_approval"]["if"]
-        intent_if = workflow["jobs"]["promotion_intent"]["if"]
-        self.assertIn("needs.prepare.outputs.launch_approved == 'false'", launch_if)
-        self.assertIn("needs.prepare.outputs.launch_approved == 'true'", marker_if)
-        self.assertIn("needs.required_stable_launch_evidence.result == 'skipped'", marker_if)
-        self.assertIn("needs.record_launch_approval.result == 'skipped'", marker_if)
-        self.assertIn("always()", intent_if)
-        self.assertIn("needs.required_catalog_readiness.result == 'success'", intent_if)
-        for required_result in (
-            "needs.sign.result == 'success'",
-            "needs.materialize_site.result == 'success'",
-            "needs.gate_exact_staged_publication.result == 'success'",
-        ):
-            self.assertIn(required_result, intent_if)
-
-    def test_whole_run_retry_uses_exact_completed_state_noop(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        prepare = workflow["jobs"]["prepare"]
-        replay = workflow["jobs"]["authenticate-completed-state"]
-        self.assertEqual(prepare["outputs"]["completed"], "${{ needs.authenticate-completed-state.outputs.completed }}")
-        self.assertEqual(prepare["permissions"], {"contents": "read"})
-        self.assertEqual(replay["permissions"], {"contents": "read"})
-        state = next(step for step in replay["steps"] if step.get("id") == "state")
-        self.assertIn("materialize_launch_evidence.py verify-completed", state["run"])
-        self.assertIn('--expected-publication-id "$expected_publication_id"', state["run"])
-        self.assertIn(
-            '--expected-publication-source-commit "$expected_publication_source_commit"',
-            state["run"],
-        )
-        self.assertIn('expected_main_parent="${EVENT_SOURCE_COMMIT}"', state["run"])
-        self.assertNotIn("GH_TOKEN", yaml.safe_dump(replay))
-        self.assertNotIn("github.token", yaml.safe_dump(replay))
-        self.assertNotIn("github.token", yaml.safe_dump(workflow["jobs"]["sign"]))
-        self.assertIn("needs.prepare.outputs.completed != 'true'", workflow["jobs"]["sign"]["if"])
-        self.assertEqual(
-            workflow["jobs"]["completed_rerun"]["if"],
-            "needs.prepare.outputs.completed == 'true'",
-        )
-
-    def test_emergency_revocation_uses_the_same_higher_sequence_promotion_contract(self) -> None:
-        workflow = load(DIRECTORY_PUBLICATION)
-        intent = workflow["jobs"]["promotion_intent"]
-        self.assertEqual(
-            set(intent["needs"]),
-            {"sign", "materialize_site", "gate_exact_staged_publication", "required_catalog_readiness"},
-        )
-        self.assertIn("needs.required_catalog_readiness.result == 'success'", intent["if"])
-        self.assertIn("gate_exact_staged_publication", intent["needs"])
 
     def test_untrusted_pull_request_bridge_reproduction_remains_secretless(self) -> None:
         workflow = load(VALIDATE)

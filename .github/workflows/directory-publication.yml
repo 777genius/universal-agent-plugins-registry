@@ -1,68 +1,26 @@
 name: Signed Directory publication
 
+# prepare -> build_site -> publish -> deploy -> verify_live. Nothing reaches the ledger until
+# the last step of publish moves the ledger, the sequence tag and the production
+# tag in one atomic push, so a failed run leaves nothing to resume: rerun it or
+# start a new one. main is never pushed. See registry/publication/README.md.
 on:
   push:
     branches: [main]
     paths:
       - "plugins/**"
       - "registry/directory.json"
-      - "registry/publication/**"
-      - "schemas/directory-*.schema.json"
-      # V2 has a separate signed protocol and bootstrap/ledger promotion.
-      # A V2-only schema edit must not sign or publish a new V1 sequence.
-      - "!schemas/directory-*-v2.schema.json"
-      - "scripts/directory_publication.py"
-      - "scripts/directory_publication_cas.py"
-      - "scripts/materialize_launch_evidence.py"
-      - "scripts/two_lane_evidence.py"
-      - "scripts/build_two_lane_readiness.py"
-      - "scripts/run_source_policy_conformance.py"
-      - "tests/e2e/source-policy-*.json"
-      - "schemas/e2e/*policy*.schema.json"
-      - "schemas/e2e/two-lane-readiness.schema.json"
-      - "schemas/e2e/two-lane-readiness-v2.schema.json"
-      - "scripts/prepare_directory_publication.py"
-      - "scripts/publication_trust_policy.py"
-      - "scripts/sign_directory_publication.py"
-      - "scripts/catalog_publication_readiness.py"
-      - "scripts/catalog_managed_readiness.py"
-      - "scripts/catalog_project_readiness.py"
-      - ".github/workflows/catalog-publication-readiness.yml"
+      - "registry/publication/config.json"
+      - "registry/publication/trusted-keys.json"
   schedule:
-    - cron: "17 4 * * 1"
+    - cron: "17 4 * * *"
   workflow_dispatch:
     inputs:
-      publication_mode:
-        description: Catalog publication, or evidence-only account runtime for an exact staged resume
-        required: true
-        default: catalog
-        type: choice
-        options: [catalog, account-runtime-evidence]
-      initialize_ledger:
-        description: Explicitly initialize schema 1 from ledger_seed_commit
+      force:
+        description: Publish a new sequence even when the content is unchanged and not close to expiry
         required: false
         default: false
         type: boolean
-      ledger_seed_commit:
-        description: Exact commit currently at the uninitialized ledger branch head
-        required: false
-        type: string
-      resume_publication_id:
-        description: Existing staged publication ID to resume without signing a new sequence
-        required: false
-        type: string
-      resume_sequence:
-        description: Existing staged sequence to resume without signing a new sequence
-        required: false
-        type: string
-      supersede_publication_id:
-        description: Current staged publication ID to supersede with a materially changed higher sequence
-        required: false
-        type: string
-      supersede_sequence:
-        description: Current staged sequence to supersede with a materially changed higher sequence
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -72,686 +30,119 @@ concurrency:
   cancel-in-progress: false
   queue: max
 
+defaults:
+  run:
+    shell: bash # Fail on any broken pipe stage.
+
 env:
   LEDGER_BRANCH: directory-publication-ledger
   UAP_ACTIVE_REPOSITORY: ${{ github.repository }}
 
 jobs:
-  authenticate-completed-state:
-    name: Authenticate exact completed-state replay
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      completed: ${{ steps.state.outputs.completed }}
-    steps:
-      - name: Validate explicit evidence-only mode before any publication mutation
-        env:
-          PUBLICATION_MODE: ${{ inputs.publication_mode || 'catalog' }}
-          EVENT_NAME: ${{ github.event_name }}
-          RESUME_ID: ${{ inputs.resume_publication_id }}
-          RESUME_SEQUENCE: ${{ inputs.resume_sequence }}
-          INITIALIZE_LEDGER: ${{ inputs.initialize_ledger }}
-          SUPERSEDE_ID: ${{ inputs.supersede_publication_id }}
-          SUPERSEDE_SEQUENCE: ${{ inputs.supersede_sequence }}
-        run: |
-          case "$PUBLICATION_MODE" in
-            catalog) ;;
-            account-runtime-evidence)
-              test "$EVENT_NAME" = workflow_dispatch
-              test -n "$RESUME_ID"
-              test -n "$RESUME_SEQUENCE"
-              test "$INITIALIZE_LEDGER" != true
-              test -z "$SUPERSEDE_ID"
-              test -z "$SUPERSEDE_SEQUENCE"
-              ;;
-            *) exit 1 ;;
-          esac
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.LEDGER_BRANCH }}
-          path: _publication-ledger
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.13"
-      - run: python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
-      - name: Require event source or authenticate exact completed state
-        id: state
-        env:
-          EVENT_SOURCE_COMMIT: ${{ github.sha }}
-          PUBLICATION_ID: ${{ github.run_id }}
-          RESUME_PUBLICATION_ID: ${{ inputs.resume_publication_id }}
-          RESUME_SEQUENCE: ${{ inputs.resume_sequence }}
-          OBSERVER_ED25519_PUBLIC_KEY: ${{ vars.STABLE_LAUNCH_OBSERVER_ED25519_PUBLIC_KEY }}
-          OBSERVER_KEY_ID: ${{ vars.STABLE_LAUNCH_OBSERVER_KEY_ID }}
-        run: |
-          git fetch --no-tags --force origin refs/heads/main:refs/remotes/origin/main
-          observed_main="$(git rev-parse refs/remotes/origin/main)"
-          expected_marker="$(python3 scripts/directory_publication_cas.py marker --repo . --source "${EVENT_SOURCE_COMMIT}" --publication-id "${PUBLICATION_ID}")"
-          if test "${observed_main}" = "${EVENT_SOURCE_COMMIT}" || test "${observed_main}" = "${expected_marker}"; then
-            echo "completed=false" >> "$GITHUB_OUTPUT"
-          else
-            expected_main_parent="${expected_marker}"
-            expected_publication_id="${PUBLICATION_ID}"
-            expected_publication_source_commit="${expected_marker}"
-            if test -n "${RESUME_PUBLICATION_ID}"; then
-              [[ "${RESUME_PUBLICATION_ID}" =~ ^[1-9][0-9]*$ ]]
-              [[ "${RESUME_SEQUENCE}" =~ ^[1-9][0-9]*$ ]]
-              sequence="$((10#${RESUME_SEQUENCE}))"
-              tag_name="directory-publication-schema-1-sequence-$(printf '%020d' "${sequence}")"
-              signed_commit="$(git -C _publication-ledger rev-parse "refs/tags/${tag_name}^{commit}")"
-              snapshot="registry/schemas/1/snapshots/$(printf '%020d' "${sequence}").json"
-              expected_publication_source_commit="$(git -C _publication-ledger show "${signed_commit}:${snapshot}" | \
-                python3 -c 'import json,sys; print(json.load(sys.stdin)["source_commit"])')"
-              observed_publication_id="$(git -C _publication-ledger show "${signed_commit}:${snapshot}" | \
-                python3 -c 'import json,sys; print(json.load(sys.stdin)["publication_id"])')"
-              test "${observed_publication_id}" = "${RESUME_PUBLICATION_ID}"
-              expected_main_parent="${EVENT_SOURCE_COMMIT}"
-              expected_publication_id="${RESUME_PUBLICATION_ID}"
-            fi
-            marker_ref="$(python3 -c 'import json; print(json.load(open("registry/publication/launch-approved-marker.json"))["marker_ref"])')"
-            python3 scripts/materialize_launch_evidence.py verify-completed \
-              --source-repo . --ledger-repo _publication-ledger --repository "$GITHUB_REPOSITORY" \
-              --main-commit "$observed_main" --main-parent "$expected_main_parent" \
-              --expected-run-id "$GITHUB_RUN_ID" --source-digest "$GITHUB_SHA" \
-              --expected-publication-id "$expected_publication_id" \
-              --expected-publication-source-commit "$expected_publication_source_commit" \
-              --caller-event-name "${{ github.event_name }}" --caller-ref "${{ github.ref }}" \
-              --caller-workflow-ref "${{ github.workflow_ref }}" --approval-tag "$marker_ref" \
-              --observer-public-key "$OBSERVER_ED25519_PUBLIC_KEY" --observer-key-id "$OBSERVER_KEY_ID"
-            echo "completed=true" >> "$GITHUB_OUTPUT"
-          fi
-
   prepare:
-    name: Prepare canonical candidate (no secrets)
-    needs: authenticate-completed-state
-    runs-on: ubuntu-latest
+    name: Prepare the exact unsigned snapshot (no secrets, no npm)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: read
     outputs:
-      candidate_digest: ${{ steps.candidate.outputs.digest }}
-      marker_commit: ${{ steps.marker.outputs.commit }}
-      initialize_ledger: ${{ steps.ledger.outputs.initialize }}
-      ledger_seed_commit: ${{ steps.ledger.outputs.seed_commit }}
-      ledger_sequence_floor: ${{ steps.ledger.outputs.sequence_floor }}
+      publish: ${{ steps.prepare.outputs.publish }}
+      renewal: ${{ steps.prepare.outputs.renewal }}
+      source_commit: ${{ steps.prepare.outputs.source_commit }}
+      candidate_digest: ${{ steps.prepare.outputs.candidate_digest }}
+      snapshot_digest: ${{ steps.prepare.outputs.snapshot_digest }}
+      generated_at: ${{ steps.prepare.outputs.generated_at }}
       ledger_head: ${{ steps.ledger.outputs.ledger_head }}
-      launch_approved: ${{ steps.launch.outputs.approved }}
-      resume_signed_ledger_commit: ${{ steps.resume.outputs.signed_ledger_commit }}
-      resume_materialized_ledger_commit: ${{ steps.resume.outputs.materialized_ledger_commit }}
-      resume_ledger_head: ${{ steps.resume.outputs.ledger_head }}
-      resume_marker_commit: ${{ steps.resume.outputs.marker_commit }}
-      resume_publication_id: ${{ steps.resume.outputs.publication_id }}
-      resume_sequence: ${{ steps.resume.outputs.sequence }}
-      resume_snapshot_digest: ${{ steps.resume.outputs.snapshot_digest }}
-      resume_main_parent: ${{ steps.resume.outputs.main_parent }}
-      completed: ${{ needs.authenticate-completed-state.outputs.completed }}
+      seed_commit: ${{ steps.ledger.outputs.seed_commit }}
+      sequence_floor: ${{ steps.ledger.outputs.sequence_floor }}
+      sequence: ${{ steps.prepare.outputs.sequence }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          path: trusted-source
+          persist-credentials: false
+      # Resolved once here: main may move during the run without failing it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: source
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.LEDGER_BRANCH }}
-          path: _publication-ledger
+          path: ledger
           fetch-depth: 0
           fetch-tags: true
+          filter: blob:none
+          sparse-checkout: registry
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
-      - name: Install no-secret validation dependencies
-        run: python3 -m pip install --disable-pip-version-check check-jsonschema==0.37.4 cryptography==46.0.3 jsonschema==4.26.0 PyYAML==6.0.3
-      - name: Create deterministic same-tree publication marker
-        id: marker
-        if: needs.authenticate-completed-state.outputs.completed != 'true' && inputs.resume_publication_id == ''
-        env:
-          PUBLICATION_ID: ${{ github.run_id }}
-          SOURCE_COMMIT: ${{ github.sha }}
-        run: |
-          marker_commit="$(python3 scripts/directory_publication_cas.py marker --repo . --source "${SOURCE_COMMIT}" --publication-id "${PUBLICATION_ID}")"
-          test "$(git show -s --format=%P "${marker_commit}")" = "${SOURCE_COMMIT}"
-          test "$(git show -s --format=%T "${marker_commit}")" = "$(git show -s --format=%T "${SOURCE_COMMIT}")"
-          git diff --exit-code "${SOURCE_COMMIT}" "${marker_commit}"
-          echo "commit=${marker_commit}" >> "$GITHUB_OUTPUT"
-      - name: Validate immutable ledger floor and explicit initialization
+      - run: python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0 PyYAML==6.0.3
+      - name: Read the immutable sequence floor
         id: ledger
-        if: needs.authenticate-completed-state.outputs.completed != 'true'
+        run: python3 trusted-source/scripts/publish_directory.py ledger-state --ledger ledger | tee -a "$GITHUB_OUTPUT"
+      - name: Prepare the candidate and build its exact snapshot
+        id: prepare
         env:
-          INITIALIZE_LEDGER: ${{ github.event_name == 'workflow_dispatch' && inputs.initialize_ledger || false }}
-          REQUESTED_SEED_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.ledger_seed_commit || '' }}
-          RESUME_PUBLICATION_ID: ${{ inputs.resume_publication_id }}
-          RESUME_SEQUENCE: ${{ inputs.resume_sequence }}
-          SUPERSEDE_PUBLICATION_ID: ${{ inputs.supersede_publication_id }}
-          SUPERSEDE_SEQUENCE: ${{ inputs.supersede_sequence }}
-        run: |
-          if { test -n "${RESUME_PUBLICATION_ID}" && test -z "${RESUME_SEQUENCE}"; } || \
-             { test -z "${RESUME_PUBLICATION_ID}" && test -n "${RESUME_SEQUENCE}"; }; then
-            echo "resume_publication_id and resume_sequence must be supplied together" >&2
-            exit 1
-          fi
-          if { test -n "${SUPERSEDE_PUBLICATION_ID}" && test -z "${SUPERSEDE_SEQUENCE}"; } || \
-             { test -z "${SUPERSEDE_PUBLICATION_ID}" && test -n "${SUPERSEDE_SEQUENCE}"; }; then
-            echo "supersede_publication_id and supersede_sequence must be supplied together" >&2
-            exit 1
-          fi
-          if test -n "${RESUME_PUBLICATION_ID}" && test -n "${SUPERSEDE_PUBLICATION_ID}"; then
-            echo "staged resume and supersession are mutually exclusive" >&2
-            exit 1
-          fi
-          if { test -n "${RESUME_PUBLICATION_ID}" || test -n "${SUPERSEDE_PUBLICATION_ID}"; } && \
-             test "${INITIALIZE_LEDGER}" = "true"; then
-            echo "staged resume or supersession cannot initialize the ledger" >&2
-            exit 1
-          fi
-          tag_prefix=directory-publication-schema-1-sequence-
-          git -C _publication-ledger fetch --force --tags origin
-          mapfile -t tags < <(git -C _publication-ledger tag --list "${tag_prefix}*" | LC_ALL=C sort)
-          if test "${INITIALIZE_LEDGER}" = "true"; then
-            [[ "${REQUESTED_SEED_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
-            if test "${#tags[@]}" -eq 0; then
-              test "$(git -C _publication-ledger rev-parse HEAD)" = "${REQUESTED_SEED_COMMIT}"
-              test ! -e _publication-ledger/registry/schemas/1/latest.json
-              test ! -e _publication-ledger/registry/schemas/1/ledger-contract.json
-            else
-              test "${#tags[@]}" -eq 1
-              sequence_one_tag="${tag_prefix}00000000000000000001"
-              test "${tags[0]}" = "${sequence_one_tag}"
-              sequence_one_commit="$(git -C _publication-ledger rev-parse "refs/tags/${sequence_one_tag}^{commit}")"
-              git -C _publication-ledger merge-base --is-ancestor "${sequence_one_commit}" HEAD
-              test "$(git -C _publication-ledger rev-parse "${sequence_one_commit}^")" = "${REQUESTED_SEED_COMMIT}"
-              git -C _publication-ledger diff --exit-code "${sequence_one_commit}" HEAD -- registry/schemas/1
-              test "$(python3 -c 'import json; print(json.load(open("_publication-ledger/registry/schemas/1/ledger-contract.json"))["seed_commit"])')" = "${REQUESTED_SEED_COMMIT}"
-              test "$(python3 -c 'import json; print(json.load(open("_publication-ledger/registry/schemas/1/latest.json"))["sequence"])')" = 1
-            fi
-            echo "initialize=true" >> "$GITHUB_OUTPUT"
-            echo "seed_commit=${REQUESTED_SEED_COMMIT}" >> "$GITHUB_OUTPUT"
-            echo "sequence_floor=" >> "$GITHUB_OUTPUT"
-          else
-            test -f _publication-ledger/registry/schemas/1/latest.json
-            test -f _publication-ledger/registry/schemas/1/ledger-contract.json
-            test "${#tags[@]}" -gt 0
-            seed_commit="$(python3 -c 'import json; print(json.load(open("_publication-ledger/registry/schemas/1/ledger-contract.json"))["seed_commit"])')"
-            [[ "${seed_commit}" =~ ^[0-9a-f]{40}$ ]]
-            git -C _publication-ledger merge-base --is-ancestor "${seed_commit}" HEAD
-            sequence_floor=
-            for tag in "${tags[@]}"; do
-              [[ "${tag}" =~ ^${tag_prefix}([0-9]{20})$ ]]
-              tag_sequence="$(python3 scripts/sequence_boundaries.py tag-value "${BASH_REMATCH[1]}")"
-              successor_args=()
-              if test -n "${sequence_floor}"; then
-                successor_args+=(--current "${sequence_floor}")
-              fi
-              expected_sequence="$(python3 scripts/sequence_boundaries.py successor "${successor_args[@]}")"
-              test "${tag_sequence}" = "${expected_sequence}"
-              git -C _publication-ledger merge-base --is-ancestor "refs/tags/${tag}" HEAD
-              sequence_floor="${tag_sequence}"
-            done
-            echo "initialize=false" >> "$GITHUB_OUTPUT"
-            echo "seed_commit=${seed_commit}" >> "$GITHUB_OUTPUT"
-            echo "sequence_floor=${sequence_floor}" >> "$GITHUB_OUTPUT"
-          fi
-          echo "ledger_head=$(git -C _publication-ledger rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Reject a new append while a signed sequence is still staged
-        if: needs.authenticate-completed-state.outputs.completed != 'true' && inputs.resume_publication_id == '' && inputs.supersede_publication_id == '' && steps.ledger.outputs.initialize != 'true'
-        env:
-          LEDGER_SEQUENCE_FLOOR: ${{ steps.ledger.outputs.sequence_floor }}
-        run: |
-          production_ref="$(python3 -c 'import json; print(json.load(open("registry/publication/production-marker.json"))["marker_ref"])')"
-          bootstrap_sequence="$(python3 -c 'import json; print(json.load(open("registry/publication/production-marker.json"))["bootstrap_sequence"])')"
-          observed="$(git -C _publication-ledger ls-remote --refs origin "${production_ref}" | awk '{ print $1 }')"
-          if test -z "${observed}"; then
-            if test "${LEDGER_SEQUENCE_FLOOR}" -ge "${bootstrap_sequence}"; then
-              echo "production marker is missing for the existing signed ledger" >&2
-              exit 1
-            fi
-            exit 0
-          fi
-          [[ "${observed}" =~ ^[0-9a-f]{40}$ ]]
-          git -C _publication-ledger fetch --no-tags origin "${observed}"
-          production_sequence="$(git -C _publication-ledger show "${observed}:registry/schemas/1/latest.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sequence"])')"
-          if test "${production_sequence}" != "${LEDGER_SEQUENCE_FLOOR}"; then
-            echo "signed sequence ${LEDGER_SEQUENCE_FLOOR} is staged while production remains at ${production_sequence}; use the explicit resume inputs" >&2
-            exit 1
-          fi
-      - name: Authenticate an exact staged signed publication
-        id: resume
-        if: needs.authenticate-completed-state.outputs.completed != 'true' && (inputs.resume_publication_id != '' || inputs.supersede_publication_id != '')
-        env:
-          RESUME_PUBLICATION_ID: ${{ inputs.resume_publication_id }}
-          RESUME_SEQUENCE: ${{ inputs.resume_sequence }}
-          SUPERSEDE_PUBLICATION_ID: ${{ inputs.supersede_publication_id }}
-          SUPERSEDE_SEQUENCE: ${{ inputs.supersede_sequence }}
-          SOURCE_HEAD: ${{ github.sha }}
-        run: |
-          mode=resume
-          REQUESTED_PUBLICATION_ID="${RESUME_PUBLICATION_ID}"
-          REQUESTED_SEQUENCE="${RESUME_SEQUENCE}"
-          if test -n "${SUPERSEDE_PUBLICATION_ID}"; then
-            mode=supersede
-            REQUESTED_PUBLICATION_ID="${SUPERSEDE_PUBLICATION_ID}"
-            REQUESTED_SEQUENCE="${SUPERSEDE_SEQUENCE}"
-          fi
-          [[ "${REQUESTED_PUBLICATION_ID}" =~ ^[1-9][0-9]*$ ]]
-          sequence="$(python3 scripts/sequence_boundaries.py validate "${REQUESTED_SEQUENCE}")"
-          tag_name="directory-publication-schema-1-sequence-$(printf '%020d' "${sequence}")"
-          signed_ledger_commit="$(git -C _publication-ledger rev-parse "refs/tags/${tag_name}^{commit}")"
-          ledger_head="$(git -C _publication-ledger rev-parse HEAD)"
-          materialized_ledger_commit="$(python3 scripts/directory_publication_cas.py staged-lineage-verify \
-            --repo _publication-ledger --signed "${signed_ledger_commit}" --current "${ledger_head}")"
-
-          feed=_publication-ledger/registry/schemas/1
-          snapshot_path="snapshots/$(printf '%020d' "${sequence}").json"
-          envelope_path="snapshots/$(printf '%020d' "${sequence}").envelope.json"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sequence"])' "${feed}/latest.json")" = "${sequence}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "${feed}/latest.json")" = "${snapshot_path}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["envelope_path"])' "${feed}/latest.json")" = "${envelope_path}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["publication_id"])' "${feed}/${snapshot_path}")" = "${REQUESTED_PUBLICATION_ID}"
-          marker_commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "${feed}/${snapshot_path}")"
-          [[ "${marker_commit}" =~ ^[0-9a-f]{40}$ ]]
-          git cat-file -e "${marker_commit}^{commit}"
-          git merge-base --is-ancestor "${marker_commit}" "${SOURCE_HEAD}"
-          snapshot_digest="sha256:$(sha256sum "${feed}/${snapshot_path}" | cut -d ' ' -f 1)"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_digest"])' "${feed}/${envelope_path}")" = "${snapshot_digest}"
-          python3 scripts/verify_directory_publication.py \
-            --feed "${feed}" --trusted-keys registry/publication/trusted-keys.json \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${sequence}"
-
-          production_ref="$(python3 -c 'import json; print(json.load(open("registry/publication/production-marker.json"))["marker_ref"])')"
-          bootstrap_sequence="$(python3 -c 'import json; print(json.load(open("registry/publication/production-marker.json"))["bootstrap_sequence"])')"
-          observed_production="$(git -C _publication-ledger ls-remote --refs origin "${production_ref}" | awk '{ print $1 }')"
-          if test -z "${observed_production}"; then
-            production_sequence="${bootstrap_sequence}"
-          else
-            [[ "${observed_production}" =~ ^[0-9a-f]{40}$ ]]
-            git -C _publication-ledger fetch --no-tags origin "${observed_production}"
-            production_sequence="$(git -C _publication-ledger show "${observed_production}:registry/schemas/1/latest.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sequence"])')"
-          fi
-          test "${production_sequence}" -lt "${sequence}"
-
-          if test "${mode}" = resume; then
-            echo "signed_ledger_commit=${signed_ledger_commit}" >> "$GITHUB_OUTPUT"
-            echo "materialized_ledger_commit=${materialized_ledger_commit}" >> "$GITHUB_OUTPUT"
-            echo "ledger_head=${ledger_head}" >> "$GITHUB_OUTPUT"
-            echo "marker_commit=${marker_commit}" >> "$GITHUB_OUTPUT"
-            echo "publication_id=${REQUESTED_PUBLICATION_ID}" >> "$GITHUB_OUTPUT"
-            echo "sequence=${sequence}" >> "$GITHUB_OUTPUT"
-            echo "snapshot_digest=${snapshot_digest}" >> "$GITHUB_OUTPUT"
-            echo "main_parent=${SOURCE_HEAD}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Observe immutable launch approval marker
-        id: launch
-        if: needs.authenticate-completed-state.outputs.completed != 'true'
-        run: |
-          marker_ref="$(python3 -c 'import json; print(json.load(open("registry/publication/launch-approved-marker.json"))["marker_ref"])')"
-          observed="$(git ls-remote --refs origin "${marker_ref}" | awk '{ print $1 }')"
-          if test -z "${observed}"; then
-            echo "approved=false" >> "$GITHUB_OUTPUT"
-          else
-            [[ "${observed}" =~ ^[0-9a-f]{40}$ ]]
-            echo "approved=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Prepare and bind exact post-merge source
-        id: candidate
-        if: needs.authenticate-completed-state.outputs.completed != 'true' && inputs.resume_publication_id == ''
-        env:
-          PUBLICATION_ID: ${{ github.run_id }}
-          SOURCE_COMMIT: ${{ steps.marker.outputs.commit }}
-          SOURCE_TREE_COMMIT: ${{ github.sha }}
-          INITIALIZE_LEDGER: ${{ steps.ledger.outputs.initialize }}
+          FORCE: ${{ inputs.force }}
           LEDGER_SEED_COMMIT: ${{ steps.ledger.outputs.seed_commit }}
           LEDGER_SEQUENCE_FLOOR: ${{ steps.ledger.outputs.sequence_floor }}
-          SUPERSEDE_SEQUENCE: ${{ inputs.supersede_sequence }}
         run: |
-          test -x /usr/bin/git
-          test -x /usr/bin/gh
+          # These tools verify the evidence attestations.
           dpkg-query --show git gh
           test -z "$(dpkg --verify git gh)"
-          ledger_args=(--ledger-seed-commit "${LEDGER_SEED_COMMIT}")
-          if test "${INITIALIZE_LEDGER}" = "true"; then
-            ledger_args+=(--initialize-ledger)
-          else
-            ledger_args+=(--ledger-sequence-floor "${LEDGER_SEQUENCE_FLOOR}")
-          fi
-          python3 scripts/prepare_directory_publication.py \
-            --directory registry/directory.json \
-            --config registry/publication/config.json \
-            --source-commit "${SOURCE_COMMIT}" \
-            --source-tree-commit "${SOURCE_TREE_COMMIT}" \
-            --publication-id "${PUBLICATION_ID}" \
-            --ledger _publication-ledger \
-            --trusted-keys registry/publication/trusted-keys.json \
-            "${ledger_args[@]}" \
-            --output candidate.json \
-            --digest-output candidate.digest
-          digest="$(tr -d '\n' < candidate.digest)"
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          test "$(wc -c < candidate.json)" -le 4194304
-          check-jsonschema --schemafile schemas/directory-publication-candidate.schema.json candidate.json
-          if test -n "${SUPERSEDE_SEQUENCE}"; then
-            supersede_sequence="$(python3 scripts/sequence_boundaries.py validate "${SUPERSEDE_SEQUENCE}")"
-            superseded_snapshot="_publication-ledger/registry/schemas/1/snapshots/$(printf '%020d' "${supersede_sequence}").json"
-            python3 scripts/directory_staged_supersession.py \
-              --candidate candidate.json --staged-snapshot "${superseded_snapshot}"
-          fi
+          mkdir prepared
+          source_commit="$(git -C source rev-parse HEAD)"
+          generated_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # Bound by design to the checkout it publishes, hence not trusted-source.
+          candidate_digest="$(cd source && python3 scripts/prepare_directory_publication.py \
+            --directory registry/directory.json --config registry/publication/config.json \
+            --source-commit "${source_commit}" --publication-id "${GITHUB_RUN_ID}" \
+            --ledger ../ledger --trusted-keys registry/publication/trusted-keys.json \
+            --ledger-seed-commit "${LEDGER_SEED_COMMIT}" --ledger-sequence-floor "${LEDGER_SEQUENCE_FLOOR}" \
+            --output ../prepared/candidate.json --digest-output ../candidate.digest)"
+          force=()
+          if test "${FORCE}" = true; then force=(--force); fi
+          {
+            echo "source_commit=${source_commit}"
+            echo "generated_at=${generated_at}"
+            echo "candidate_digest=${candidate_digest}"
+          } | tee -a "$GITHUB_OUTPUT"
+          python3 trusted-source/scripts/directory_snapshot.py \
+            --candidate prepared/candidate.json --candidate-digest "${candidate_digest}" \
+            --trusted-keys trusted-source/registry/publication/trusted-keys.json --ledger ledger \
+            --ledger-seed-commit "${LEDGER_SEED_COMMIT}" --ledger-sequence-floor "${LEDGER_SEQUENCE_FLOOR}" \
+            --now "${generated_at}" --output prepared/snapshot.json "${force[@]}" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: needs.authenticate-completed-state.outputs.completed != 'true' && inputs.resume_publication_id == ''
+        if: steps.prepare.outputs.publish == 'true'
         with:
-          name: directory-candidate-${{ github.run_id }}
-          path: |
-            candidate.json
-            candidate.digest
+          name: prepared
+          path: prepared
           if-no-files-found: error
           retention-days: 1
-
-  sign:
-    name: Authenticate staged publication or append a signed sequence
-    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.completed != 'true'
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: directory-publication
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      ledger_commit: ${{ needs.prepare.outputs.resume_signed_ledger_commit || steps.commit.outputs.ledger_commit }}
-      materialized_ledger_commit: ${{ needs.prepare.outputs.resume_materialized_ledger_commit || steps.commit.outputs.materialized_ledger_commit }}
-      ledger_head: ${{ needs.prepare.outputs.resume_ledger_head || needs.prepare.outputs.ledger_head }}
-      marker_commit: ${{ needs.prepare.outputs.resume_marker_commit || steps.marker.outputs.commit }}
-      signed_bundle_digest: ${{ steps.commit.outputs.signed_bundle_digest }}
-      marker_bundle_digest: ${{ steps.commit.outputs.marker_bundle_digest }}
-      signed_artifact_name: ${{ steps.commit.outputs.signed_artifact_name }}
-      publication_id: ${{ needs.prepare.outputs.resume_publication_id || github.run_id }}
-      sequence: ${{ needs.prepare.outputs.resume_sequence || steps.signed.outputs.sequence }}
-      snapshot_digest: ${{ needs.prepare.outputs.resume_snapshot_digest || steps.signed.outputs.snapshot_digest }}
-      main_parent: ${{ needs.prepare.outputs.resume_main_parent || steps.commit.outputs.main_parent }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.resume_publication_id == ''
-        with:
-          ref: ${{ github.sha }}
-          path: trusted-source
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.resume_publication_id == ''
-        with:
-          ref: ${{ env.LEDGER_BRANCH }}
-          path: ledger
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: inputs.resume_publication_id == ''
-        with:
-          name: directory-candidate-${{ github.run_id }}
-          path: candidate
-      - name: Verify reviewed system-only signer runtime
-        if: inputs.resume_publication_id == ''
-        run: |
-          test -x /usr/bin/python3
-          test -x /usr/bin/openssl
-          test -x /usr/bin/git
-          dpkg-query --show python3 openssl git
-          test -z "$(dpkg --verify python3 openssl git)"
-          /usr/bin/openssl version
-      - name: Observe protected main freshness without signing seed
-        id: freshness
-        if: inputs.resume_publication_id == ''
-        working-directory: trusted-source
-        env:
-          EVENT_SOURCE_COMMIT: ${{ github.sha }}
-          PUBLICATION_ID: ${{ github.run_id }}
-        run: |
-          git fetch --no-tags --force origin refs/heads/main:refs/remotes/origin/main
-          observed_source_commit="$(git rev-parse refs/remotes/origin/main)"
-          expected_marker="$(python3 scripts/directory_publication_cas.py marker --repo . --source "${EVENT_SOURCE_COMMIT}" --publication-id "${PUBLICATION_ID}")"
-          test "${observed_source_commit}" = "${EVENT_SOURCE_COMMIT}" || test "${observed_source_commit}" = "${expected_marker}"
-          echo "source_commit=${EVENT_SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
-      - name: Recreate and verify deterministic marker without signing seed
-        id: marker
-        if: inputs.resume_publication_id == ''
-        working-directory: trusted-source
-        env:
-          PUBLICATION_ID: ${{ github.run_id }}
-          EVENT_SOURCE_COMMIT: ${{ github.sha }}
-          EXPECTED_MARKER_COMMIT: ${{ needs.prepare.outputs.marker_commit }}
-        run: |
-          marker_commit="$(python3 scripts/directory_publication_cas.py marker --repo . --source "${EVENT_SOURCE_COMMIT}" --publication-id "${PUBLICATION_ID}")"
-          test "${marker_commit}" = "${EXPECTED_MARKER_COMMIT}"
-          test "$(python3 -c 'import json; print(json.load(open("../candidate/candidate.json"))["source_commit"])')" = "${marker_commit}"
-          echo "commit=${marker_commit}" >> "$GITHUB_OUTPUT"
-      - name: Validate candidate digest, sequence, and sign
-        id: signed
-        if: inputs.resume_publication_id == ''
-        working-directory: trusted-source
-        env:
-          DIRECTORY_ED25519_PRIVATE_KEY: ${{ secrets.DIRECTORY_ED25519_PRIVATE_KEY }}
-          DIRECTORY_SIGNING_KEY_ID: ${{ vars.DIRECTORY_SIGNING_KEY_ID }}
-          EXPECTED_CANDIDATE_DIGEST: ${{ needs.prepare.outputs.candidate_digest }}
-          INITIALIZE_LEDGER: ${{ needs.prepare.outputs.initialize_ledger }}
-          LEDGER_SEED_COMMIT: ${{ needs.prepare.outputs.ledger_seed_commit }}
-          LEDGER_SEQUENCE_FLOOR: ${{ needs.prepare.outputs.ledger_sequence_floor }}
-          EXPECTED_LEDGER_HEAD: ${{ needs.prepare.outputs.ledger_head }}
-          OBSERVED_SOURCE_COMMIT: ${{ steps.freshness.outputs.source_commit }}
-          EXPECTED_MARKER_COMMIT: ${{ steps.marker.outputs.commit }}
-        run: |
-          test "${OBSERVED_SOURCE_COMMIT}" = "${{ github.sha }}"
-          test "$(git rev-parse HEAD)" = "${OBSERVED_SOURCE_COMMIT}"
-          test "$(git -C ../ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_HEAD}"
-          test "$(/usr/bin/python3 -c 'import json; print(json.load(open("../candidate/candidate.json"))["source_commit"])')" = "${EXPECTED_MARKER_COMMIT}"
-          test "$(tr -d '\n' < ../candidate/candidate.digest)" = "${EXPECTED_CANDIDATE_DIGEST}"
-          ledger_args=(--ledger-seed-commit "${LEDGER_SEED_COMMIT}")
-          if test "${INITIALIZE_LEDGER}" = "true"; then
-            sequence_one_tag=directory-publication-schema-1-sequence-00000000000000000001
-            mapfile -t initialization_tags < <(git -C ../ledger tag --list 'directory-publication-schema-1-sequence-*' | LC_ALL=C sort)
-            if test -e ../ledger/registry/schemas/1/latest.json; then
-              test "${#initialization_tags[@]}" -eq 1
-              test "${initialization_tags[0]}" = "${sequence_one_tag}"
-              sequence_one_commit="$(git -C ../ledger rev-parse "refs/tags/${sequence_one_tag}^{commit}")"
-              git -C ../ledger merge-base --is-ancestor "${sequence_one_commit}" HEAD
-              test "$(git -C ../ledger rev-parse "${sequence_one_commit}^")" = "${LEDGER_SEED_COMMIT}"
-              git -C ../ledger diff --exit-code "${sequence_one_commit}" HEAD -- registry/schemas/1
-            else
-              test "$(git -C ../ledger rev-parse HEAD)" = "${LEDGER_SEED_COMMIT}"
-              test "${#initialization_tags[@]}" -eq 0
-            fi
-            ledger_args+=(--initialize-ledger)
-          else
-            git -C ../ledger merge-base --is-ancestor "${LEDGER_SEED_COMMIT}" HEAD
-            ledger_args+=(--ledger-sequence-floor "${LEDGER_SEQUENCE_FLOOR}")
-          fi
-          now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          /usr/bin/python3 -I scripts/sign_directory_publication.py \
-            --candidate ../candidate/candidate.json \
-            --candidate-digest "${EXPECTED_CANDIDATE_DIGEST}" \
-            --config registry/publication/config.json \
-            --ledger ../ledger \
-            --trusted-keys registry/publication/trusted-keys.json \
-            --key-id "${DIRECTORY_SIGNING_KEY_ID}" \
-            --now "${now}" \
-            "${ledger_args[@]}" \
-            --result ../publication-result.json
-          echo "sequence=$(/usr/bin/python3 -c 'import json; print(json.load(open("../publication-result.json"))["sequence"])')" >> "$GITHUB_OUTPUT"
-          echo "snapshot_digest=$(/usr/bin/python3 -c 'import json; print(json.load(open("../publication-result.json"))["snapshot_digest"])')" >> "$GITHUB_OUTPUT"
-      - name: Enforce append-only diff and prepare exact signed objects
-        id: commit
-        if: inputs.resume_publication_id == ''
-        working-directory: ledger
-        env:
-          PUBLISHED_SEQUENCE: ${{ steps.signed.outputs.sequence }}
-          INITIALIZE_LEDGER: ${{ needs.prepare.outputs.initialize_ledger }}
-          EVENT_SOURCE_COMMIT: ${{ github.sha }}
-          MARKER_COMMIT: ${{ steps.marker.outputs.commit }}
-        run: |
-          git -C ../trusted-source fetch --no-tags --force origin refs/heads/main:refs/remotes/origin/main
-          test "$(git -C ../trusted-source rev-parse refs/remotes/origin/main)" = "${EVENT_SOURCE_COMMIT}"
-          tag_name="directory-publication-schema-1-sequence-$(printf '%020d' "${PUBLISHED_SEQUENCE}")"
-          git add -N registry/schemas/1
-          if git diff --name-status -- registry/schemas/1/snapshots | awk '$1 != "A" { exit 1 }'; then :; else
-            echo "Historical snapshot or envelope was modified" >&2
-            exit 1
-          fi
-          contract_status="$(git diff --name-status -- registry/schemas/1/ledger-contract.json)"
-          if test "${INITIALIZE_LEDGER}" = "true"; then
-            test -z "${contract_status}" || test "${contract_status}" = $'A\tregistry/schemas/1/ledger-contract.json'
-          else
-            test -z "${contract_status}"
-          fi
-          git diff --exit-code -- . ':!registry/schemas/1/latest.json' ':!registry/schemas/1/ledger-contract.json' ':!registry/schemas/1/snapshots/**' || {
-            echo "Signer changed a path outside the schema-1 ledger" >&2
-            exit 1
-          }
-          if test -n "$(git status --porcelain)"; then
-            git config user.name "uap-directory-publisher[bot]"
-            git config user.email "uap-directory-publisher[bot]@users.noreply.github.com"
-            git add registry/schemas/1/latest.json registry/schemas/1/ledger-contract.json registry/schemas/1/snapshots
-            git commit -m "chore(directory): publish signed snapshot"
-            test -z "$(git tag --list "${tag_name}")"
-            ledger_commit="$(git rev-parse HEAD)"
-          else
-            ledger_commit="$(git rev-parse "refs/tags/${tag_name}^{commit}")"
-            git merge-base --is-ancestor "${ledger_commit}" HEAD
-            git diff --exit-code "${ledger_commit}" HEAD -- registry
-          fi
-          ledger_old="$(git rev-parse "${ledger_commit}^")"
-          test "${ledger_old}" = "${{ needs.prepare.outputs.ledger_head }}"
-          mkdir -p ../signed-objects
-          git update-ref refs/bundles/directory-signed "${ledger_commit}"
-          git bundle create ../signed-objects/signed-ledger.bundle refs/bundles/directory-signed "^${ledger_old}"
-          git -C ../trusted-source update-ref refs/bundles/directory-marker "${MARKER_COMMIT}"
-          git -C ../trusted-source bundle create ../signed-objects/publication-marker.bundle refs/bundles/directory-marker "^${EVENT_SOURCE_COMMIT}"
-          test "$(stat -c %s ../signed-objects/signed-ledger.bundle)" -le 33554432
-          test "$(stat -c %s ../signed-objects/publication-marker.bundle)" -le 1048576
-          echo "ledger_commit=${ledger_commit}" >> "$GITHUB_OUTPUT"
-          echo "signed_bundle_digest=sha256:$(sha256sum ../signed-objects/signed-ledger.bundle | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          echo "marker_bundle_digest=sha256:$(sha256sum ../signed-objects/publication-marker.bundle | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          echo "signed_artifact_name=directory-signed-objects-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-          echo "main_parent=${MARKER_COMMIT}" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.resume_publication_id == ''
-        with:
-          name: ${{ steps.commit.outputs.signed_artifact_name }}
-          path: signed-objects
-          if-no-files-found: error
-          retention-days: 1
-      - name: Reuse only the pre-authenticated staged identity
-        if: inputs.resume_publication_id != ''
-        env:
-          SIGNED_LEDGER_COMMIT: ${{ needs.prepare.outputs.resume_signed_ledger_commit }}
-          MATERIALIZED_LEDGER_COMMIT: ${{ needs.prepare.outputs.resume_materialized_ledger_commit }}
-          LEDGER_HEAD: ${{ needs.prepare.outputs.resume_ledger_head }}
-          MARKER_COMMIT: ${{ needs.prepare.outputs.resume_marker_commit }}
-          PUBLICATION_ID: ${{ needs.prepare.outputs.resume_publication_id }}
-          PUBLICATION_SEQUENCE: ${{ needs.prepare.outputs.resume_sequence }}
-          SNAPSHOT_DIGEST: ${{ needs.prepare.outputs.resume_snapshot_digest }}
-          MAIN_PARENT: ${{ needs.prepare.outputs.resume_main_parent }}
-        run: |
-          [[ "${SIGNED_LEDGER_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${MATERIALIZED_LEDGER_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${LEDGER_HEAD}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${MARKER_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${MAIN_PARENT}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${PUBLICATION_ID}" =~ ^[1-9][0-9]*$ ]]
-          [[ "${PUBLICATION_SEQUENCE}" =~ ^[1-9][0-9]*$ ]]
-          [[ "${SNAPSHOT_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
-
-  completed_rerun:
-    name: Accept exact already-persisted whole-run retry
-    needs: prepare
-    if: needs.prepare.outputs.completed == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions:
-      contents: read
-    steps:
-      - run: echo "Exact permanent evidence CAS state already committed for this workflow run."
+          overwrite: true
 
   build_site:
-    name: Build exact-sequence site artifact (no write token)
-    needs: sign
-    runs-on: ubuntu-latest
+    name: Build the site from the unsigned snapshot (npm, untrusted output)
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: read
     outputs:
-      archive_digest: ${{ steps.artifact.outputs.archive_digest }}
-      manifest_digest: ${{ steps.artifact.outputs.manifest_digest }}
-      provenance_digest: ${{ steps.artifact.outputs.provenance_digest }}
-      signed_snapshot_digest: ${{ steps.snapshot.outputs.digest }}
+      site_digest: ${{ steps.archive.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.resume_publication_id != '' && needs.sign.outputs.ledger_commit || needs.sign.outputs.ledger_head }}
-          path: ledger
-          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.source_commit }}
+          path: source
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: inputs.resume_publication_id == ''
         with:
-          name: ${{ needs.sign.outputs.signed_artifact_name }}
-          path: ${{ runner.temp }}/signed-objects
-      - name: Import the exact signed commit without publishing it
-        if: inputs.resume_publication_id == ''
-        env:
-          EXPECTED_LEDGER_PARENT: ${{ needs.sign.outputs.ledger_head }}
-          EXPECTED_SIGNED_COMMIT: ${{ needs.sign.outputs.ledger_commit }}
-          EXPECTED_BUNDLE_DIGEST: ${{ needs.sign.outputs.signed_bundle_digest }}
-        run: |
-          bundle="${RUNNER_TEMP}/signed-objects/signed-ledger.bundle"
-          test -f "${bundle}" && test ! -L "${bundle}"
-          test "$(stat -c %h "${bundle}")" = 1
-          test "$(stat -c %s "${bundle}")" -le 33554432
-          test "sha256:$(sha256sum "${bundle}" | cut -d ' ' -f 1)" = "${EXPECTED_BUNDLE_DIGEST}"
-          test "$(git -C ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_PARENT}"
-          git -C ledger bundle verify "${bundle}"
-          test "$(git -C ledger bundle list-heads "${bundle}")" = "${EXPECTED_SIGNED_COMMIT} refs/bundles/directory-signed"
-          git -C ledger fetch --no-tags "${bundle}" refs/bundles/directory-signed
-          test "$(git -C ledger show -s --format=%P "${EXPECTED_SIGNED_COMMIT}")" = "${EXPECTED_LEDGER_PARENT}"
-          test "$(git -C ledger rev-list "${EXPECTED_LEDGER_PARENT}..${EXPECTED_SIGNED_COMMIT}" | wc -l)" -eq 1
-          git -C ledger checkout --detach "${EXPECTED_SIGNED_COMMIT}"
-      - name: Export the exact signed snapshot and remove the ledger checkout
-        id: snapshot
-        env:
-          EXPECTED_LEDGER_COMMIT: ${{ needs.sign.outputs.ledger_commit }}
-        run: |
-          test "$(git -C ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_COMMIT}"
-          snapshot_path="$(python3 -c 'import json; p=json.load(open("ledger/registry/schemas/1/latest.json")); print(p["snapshot_path"])')"
-          if [[ ! "${snapshot_path}" =~ ^snapshots/[0-9]{20}\.json$ ]]; then
-            echo "Unsafe signed snapshot path: ${snapshot_path}" >&2
-            exit 1
-          fi
-          test -f "ledger/registry/schemas/1/${snapshot_path}"
-          install -m 0444 "ledger/registry/schemas/1/${snapshot_path}" "${RUNNER_TEMP}/signed-snapshot.json"
-          echo "digest=sha256:$(sha256sum "${RUNNER_TEMP}/signed-snapshot.json" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          rm -rf "${GITHUB_WORKSPACE}/ledger"
-          test ! -e "${GITHUB_WORKSPACE}/ledger"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.resume_publication_id != '' && needs.sign.outputs.marker_commit || github.sha }}
-          path: trusted-source
-          persist-credentials: false
-      - name: Recreate the unpublished source marker locally
-        if: inputs.resume_publication_id == ''
-        working-directory: trusted-source
-        env:
-          SOURCE_COMMIT: ${{ github.sha }}
-          MARKER_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-        run: |
-          test "$(git rev-parse HEAD)" = "${SOURCE_COMMIT}"
-          test "$(python3 scripts/directory_publication_cas.py marker --repo . --source "${SOURCE_COMMIT}" --publication-id "${GITHUB_RUN_ID}")" = "${MARKER_COMMIT}"
-          git checkout --detach "${MARKER_COMMIT}"
+          name: prepared
+          path: prepared
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
         with:
           version: 10.34.5
@@ -760,712 +151,117 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: trusted-source/site/pnpm-lock.yaml
-      - name: Generate from the exact signed snapshot
-        working-directory: trusted-source/site
+          cache-dependency-path: source/site/pnpm-lock.yaml
+      - name: Generate the site
+        working-directory: source/site
         env:
           NUXT_APP_BASE_URL: /universal-agent-plugins-registry/
           NUXT_PUBLIC_SITE_URL: https://777genius.github.io/universal-agent-plugins-registry
           NUXT_PUBLIC_REPOSITORY_URL: https://github.com/777genius/universal-agent-plugins-registry
-          UAP_SIGNED_SNAPSHOT_PATH: ${{ runner.temp }}/signed-snapshot.json
+          UAP_SIGNED_SNAPSHOT_PATH: ${{ github.workspace }}/prepared/snapshot.json
         run: |
-          test ! -e "../../ledger"
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm generate
           pnpm check:generated
-          if test -L scripts/finalize-registry-landing.mjs || test -e scripts/finalize-registry-landing.mjs; then
-            test -f scripts/finalize-registry-landing.mjs
-            test ! -L scripts/finalize-registry-landing.mjs
-            node scripts/finalize-registry-landing.mjs
-          fi
-      - name: Create bounded static artifact and manifest
-        id: artifact
-        working-directory: trusted-source/site
-        env:
-          LEDGER_COMMIT: ${{ needs.sign.outputs.ledger_commit }}
-          SOURCE_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          EXPECTED_SNAPSHOT_DIGEST: ${{ steps.snapshot.outputs.digest }}
+          node scripts/finalize-registry-landing.mjs
+      - name: Archive the generated files
+        id: archive
         run: |
-          public=.output/public
-          test -d "${public}"
-          test -z "$(find "${public}" \( -type l -o -type b -o -type c -o -type p -o -type s \) -print -quit)"
-          find "${public}" -type f -print0 | while IFS= read -r -d '' file; do
-            relative="${file#${public}/}"
-            case "${relative}" in
-              *[!A-Za-z0-9._~@%+=:,/-]*) echo "Unsafe generated path: ${relative}" >&2; exit 1 ;;
-              -*|*/-*) echo "Generated path has an option-like segment: ${relative}" >&2; exit 1 ;;
-            esac
-          done
-          file_count="$(find "${public}" -type f | wc -l)"
-          total_bytes="$(find "${public}" -type f -printf '%s\n' | awk '{ total += $1 } END { print total + 0 }')"
-          test "${file_count}" -gt 0
-          test "${file_count}" -le 20000
-          test "${total_bytes}" -le 104857600
-          rm -rf "${RUNNER_TEMP}/site-artifact" "${RUNNER_TEMP}/site-files.list"
-          mkdir -p "${RUNNER_TEMP}/site-artifact"
-          (
-            cd "${public}"
-            find . -type f -printf '%P\0' | LC_ALL=C sort -z > "${RUNNER_TEMP}/site-files.list"
-            xargs -0 sha256sum -- < "${RUNNER_TEMP}/site-files.list" > "${RUNNER_TEMP}/site-artifact/site.files.sha256"
-            tar --format=ustar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner --no-recursion --verbatim-files-from --null -cf "${RUNNER_TEMP}/site-artifact/site.tar" -T "${RUNNER_TEMP}/site-files.list"
-          )
-          snapshot_digest="sha256:$(sha256sum "${RUNNER_TEMP}/signed-snapshot.json" | cut -d ' ' -f 1)"
-          test "${snapshot_digest}" = "${EXPECTED_SNAPSHOT_DIGEST}"
-          archive_digest="sha256:$(sha256sum "${RUNNER_TEMP}/site-artifact/site.tar" | cut -d ' ' -f 1)"
-          echo "${archive_digest}" > "${RUNNER_TEMP}/site-artifact/site.tar.sha256"
-          {
-            echo "ledger_commit=${LEDGER_COMMIT}"
-            echo "source_commit=${SOURCE_COMMIT}"
-            echo "snapshot_digest=${snapshot_digest}"
-            echo "file_count=${file_count}"
-            echo "total_bytes=${total_bytes}"
-          } > "${RUNNER_TEMP}/site-artifact/site.provenance"
-          test "$(stat -c %s "${RUNNER_TEMP}/site-artifact/site.tar")" -le 110100480
-          test "$(stat -c %s "${RUNNER_TEMP}/site-artifact/site.files.sha256")" -le 4194304
-          test "$(stat -c %s "${RUNNER_TEMP}/site-artifact/site.provenance")" -le 4096
-          test "$(stat -c %s "${RUNNER_TEMP}/site-artifact/site.tar.sha256")" -le 128
-          echo "archive_digest=${archive_digest}" >> "$GITHUB_OUTPUT"
-          echo "manifest_digest=sha256:$(sha256sum "${RUNNER_TEMP}/site-artifact/site.files.sha256" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-          echo "provenance_digest=sha256:$(sha256sum "${RUNNER_TEMP}/site-artifact/site.provenance" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          (cd source/site/.output/public && find . -type f -printf '%P\0' | LC_ALL=C sort -z) > site.list
+          tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --no-recursion \
+            --verbatim-files-from --null -C source/site/.output/public -cf site.tar -T site.list
+          echo "digest=sha256:$(sha256sum site.tar | cut -d ' ' -f 1)" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: directory-site-${{ github.run_id }}
-          path: ${{ runner.temp }}/site-artifact
+          name: site
+          path: site.tar
           if-no-files-found: error
           retention-days: 1
+          overwrite: true
 
-  materialize_site:
-    name: Validate and atomically publish signed static artifact
-    needs: [sign, build_site]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: directory-publication-materialization
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      ledger_commit: ${{ steps.publish.outputs.ledger_commit || steps.commit.outputs.ledger_commit }}
-      publication_commit: ${{ steps.publish.outputs.publication_commit || steps.commit.outputs.publication_commit }}
-      signed_commit: ${{ steps.publish.outputs.signed_commit || needs.sign.outputs.ledger_commit }}
+  publish:
+    name: Sign, gate and publish in one atomic push (no npm, no pip)
+    needs: [prepare, build_site]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: directory-publication
+    env:
+      SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
+      LEDGER_HEAD: ${{ needs.prepare.outputs.ledger_head }}
+      SNAPSHOT_DIGEST: ${{ needs.prepare.outputs.snapshot_digest }}
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: directory-site-${{ github.run_id }}
-          path: ${{ runner.temp }}/publication-artifact
-      - name: Reject unsafe archive entries and verify the artifact
-        env:
-          EXPECTED_ARCHIVE_DIGEST: ${{ needs.build_site.outputs.archive_digest }}
-          EXPECTED_MANIFEST_DIGEST: ${{ needs.build_site.outputs.manifest_digest }}
-          EXPECTED_PROVENANCE_DIGEST: ${{ needs.build_site.outputs.provenance_digest }}
-          EXPECTED_SNAPSHOT_DIGEST: ${{ needs.build_site.outputs.signed_snapshot_digest }}
-          EXPECTED_LEDGER_COMMIT: ${{ needs.sign.outputs.ledger_commit }}
-          EXPECTED_SOURCE_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-        run: |
-          artifact="${RUNNER_TEMP}/publication-artifact"
-          test -z "$(find "${artifact}" -mindepth 1 ! -type f -print -quit)"
-          test -z "$(find "${artifact}" -type f -links +1 -print -quit)"
-          printf '%s\n' site.files.sha256 site.provenance site.tar site.tar.sha256 > "${RUNNER_TEMP}/expected-artifact.paths"
-          find "${artifact}" -type f -printf '%P\n' | LC_ALL=C sort > "${RUNNER_TEMP}/actual-artifact.paths"
-          diff -u "${RUNNER_TEMP}/expected-artifact.paths" "${RUNNER_TEMP}/actual-artifact.paths"
-          test "$(stat -c %s "${artifact}/site.tar")" -le 110100480
-          test "$(stat -c %s "${artifact}/site.files.sha256")" -le 4194304
-          test "$(stat -c %s "${artifact}/site.provenance")" -le 4096
-          test "$(stat -c %s "${artifact}/site.tar.sha256")" -le 128
-          test "$(tr -d '\n' < "${artifact}/site.tar.sha256")" = "${EXPECTED_ARCHIVE_DIGEST}"
-          test "sha256:$(sha256sum "${artifact}/site.tar" | cut -d ' ' -f 1)" = "${EXPECTED_ARCHIVE_DIGEST}"
-          test "sha256:$(sha256sum "${artifact}/site.files.sha256" | cut -d ' ' -f 1)" = "${EXPECTED_MANIFEST_DIGEST}"
-          test "sha256:$(sha256sum "${artifact}/site.provenance" | cut -d ' ' -f 1)" = "${EXPECTED_PROVENANCE_DIGEST}"
-          grep -Fx "ledger_commit=${EXPECTED_LEDGER_COMMIT}" "${artifact}/site.provenance"
-          grep -Fx "source_commit=${EXPECTED_SOURCE_COMMIT}" "${artifact}/site.provenance"
-          grep -Fx "snapshot_digest=${EXPECTED_SNAPSHOT_DIGEST}" "${artifact}/site.provenance"
-          test "$(wc -l < "${artifact}/site.provenance")" -eq 5
-          LC_ALL=C tar -tf "${artifact}/site.tar" > "${RUNNER_TEMP}/archive.paths"
-          LC_ALL=C tar --numeric-owner --full-time -tvf "${artifact}/site.tar" > "${RUNNER_TEMP}/archive.verbose"
-          test "$(wc -l < "${RUNNER_TEMP}/archive.paths")" -le 20000
-          awk 'substr($0, 1, 1) != "-" { exit 1 }' "${RUNNER_TEMP}/archive.verbose"
-          awk '
-            /^\// || /\\/ || /\/\// || /(^|\/)\.\.?($|\/)/ ||
-            /(^|\/)-/ || /[^A-Za-z0-9._~@%+=:,\/-]/ { exit 1 }
-          ' "${RUNNER_TEMP}/archive.paths"
-          test "$(LC_ALL=C sort -u "${RUNNER_TEMP}/archive.paths" | wc -l)" -eq "$(wc -l < "${RUNNER_TEMP}/archive.paths")"
-          awk '{ path = tolower($0); if (path ~ /(^|\/)\.git[^\/]*($|\/)/ || path ~ /(^|\/)(\.github|hooks)($|\/)/ || seen[path]++) exit 1 }' "${RUNNER_TEMP}/archive.paths"
-          awk 'NF != 2 || $1 !~ /^[0-9a-f]{64}$/ { exit 1 } { print $2 }' "${artifact}/site.files.sha256" > "${RUNNER_TEMP}/manifest.paths"
-          test "$(wc -l < "${RUNNER_TEMP}/manifest.paths")" -eq "$(wc -l < "${RUNNER_TEMP}/archive.paths")"
-          diff -u <(LC_ALL=C sort "${RUNNER_TEMP}/archive.paths") <(LC_ALL=C sort "${RUNNER_TEMP}/manifest.paths")
-          expected_files="$(awk -F= '$1 == "file_count" { print $2 }' "${artifact}/site.provenance")"
-          expected_bytes="$(awk -F= '$1 == "total_bytes" { print $2 }' "${artifact}/site.provenance")"
-          archive_bytes="$(awk '{ total += $3 } END { print total + 0 }' "${RUNNER_TEMP}/archive.verbose")"
-          [[ "${expected_files}" =~ ^[0-9]+$ && "${expected_bytes}" =~ ^[0-9]+$ ]]
-          test "${expected_files}" -gt 0
-          test "${expected_files}" -le 20000
-          test "${expected_bytes}" -le 104857600
-          test "$(wc -l < "${RUNNER_TEMP}/archive.paths")" = "${expected_files}"
-          test "${archive_bytes}" = "${expected_bytes}"
-          mkdir -p "${RUNNER_TEMP}/validated-site"
-          tar --no-same-owner --no-same-permissions -xf "${artifact}/site.tar" -C "${RUNNER_TEMP}/validated-site"
-          (
-            cd "${RUNNER_TEMP}/validated-site"
-            sha256sum --check "${artifact}/site.files.sha256"
-          )
-          test "$(find "${RUNNER_TEMP}/validated-site" -type f | wc -l)" = "$(wc -l < "${RUNNER_TEMP}/archive.paths")"
-          actual_bytes="$(find "${RUNNER_TEMP}/validated-site" -type f -printf '%s\n' | awk '{ total += $1 } END { print total + 0 }')"
-          test "$(find "${RUNNER_TEMP}/validated-site" -type f | wc -l)" = "${expected_files}"
-          test "${actual_bytes}" = "${expected_bytes}"
-      - name: Fetch the exact shared-ledger head without credentials
-        env:
-          EXPECTED_LEDGER_HEAD: ${{ needs.sign.outputs.ledger_head }}
-        run: |
-          git init ledger
-          git -C ledger remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git -C ledger fetch origin "${EXPECTED_LEDGER_HEAD}"
-          git -C ledger checkout --detach FETCH_HEAD
-          test "$(git -C ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_HEAD}"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: inputs.resume_publication_id == ''
-        with:
-          name: ${{ needs.sign.outputs.signed_artifact_name }}
-          path: ${{ runner.temp }}/signed-objects
-      # Required for both fresh and resumed publication: the Pi denial gate
-      # must be available before any publisher token can be acquired.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: trusted-source
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        if: inputs.resume_publication_id == ''
-        with:
-          python-version: "3.13"
-      - name: Authenticate transported signed objects and current signature
-        if: inputs.resume_publication_id == ''
-        env:
-          EXPECTED_LEDGER_PARENT: ${{ needs.sign.outputs.ledger_head }}
-          EXPECTED_SIGNED_COMMIT: ${{ needs.sign.outputs.ledger_commit }}
-          EXPECTED_MARKER_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          EXPECTED_SIGNED_BUNDLE_DIGEST: ${{ needs.sign.outputs.signed_bundle_digest }}
-          EXPECTED_MARKER_BUNDLE_DIGEST: ${{ needs.sign.outputs.marker_bundle_digest }}
-          EXPECTED_SNAPSHOT_DIGEST: ${{ needs.sign.outputs.snapshot_digest }}
-          EXPECTED_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-        run: |
-          artifact="${RUNNER_TEMP}/signed-objects"
-          test -z "$(find "${artifact}" -mindepth 1 ! -type f -print -quit)"
-          test -z "$(find "${artifact}" -type f -links +1 -print -quit)"
-          printf '%s\n' publication-marker.bundle signed-ledger.bundle > "${RUNNER_TEMP}/expected-bundles.paths"
-          find "${artifact}" -type f -printf '%P\n' | LC_ALL=C sort > "${RUNNER_TEMP}/actual-bundles.paths"
-          diff -u "${RUNNER_TEMP}/expected-bundles.paths" "${RUNNER_TEMP}/actual-bundles.paths"
-          test "$(stat -c %s "${artifact}/signed-ledger.bundle")" -le 33554432
-          test "$(stat -c %s "${artifact}/publication-marker.bundle")" -le 1048576
-          test "sha256:$(sha256sum "${artifact}/signed-ledger.bundle" | cut -d ' ' -f 1)" = "${EXPECTED_SIGNED_BUNDLE_DIGEST}"
-          test "sha256:$(sha256sum "${artifact}/publication-marker.bundle" | cut -d ' ' -f 1)" = "${EXPECTED_MARKER_BUNDLE_DIGEST}"
-          test "$(git -C ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_PARENT}"
-          test "$(git -C trusted-source rev-parse HEAD)" = "${GITHUB_SHA}"
-          git -C ledger fetch --no-tags origin "${GITHUB_SHA}"
-          git -C ledger bundle verify "${artifact}/signed-ledger.bundle"
-          git -C ledger bundle verify "${artifact}/publication-marker.bundle"
-          test "$(git -C ledger bundle list-heads "${artifact}/signed-ledger.bundle")" = "${EXPECTED_SIGNED_COMMIT} refs/bundles/directory-signed"
-          test "$(git -C ledger bundle list-heads "${artifact}/publication-marker.bundle")" = "${EXPECTED_MARKER_COMMIT} refs/bundles/directory-marker"
-          git -C ledger fetch --no-tags "${artifact}/signed-ledger.bundle" refs/bundles/directory-signed
-          git -C ledger fetch --no-tags "${artifact}/publication-marker.bundle" refs/bundles/directory-marker
-          test "$(git -C ledger show -s --format=%P "${EXPECTED_SIGNED_COMMIT}")" = "${EXPECTED_LEDGER_PARENT}"
-          test "$(git -C ledger rev-list "${EXPECTED_LEDGER_PARENT}..${EXPECTED_SIGNED_COMMIT}" | wc -l)" -eq 1
-          test "$(python3 trusted-source/scripts/directory_publication_cas.py marker --repo ledger --source "${GITHUB_SHA}" --publication-id "${GITHUB_RUN_ID}")" = "${EXPECTED_MARKER_COMMIT}"
-          git -C ledger checkout --detach "${EXPECTED_SIGNED_COMMIT}"
-          feed=ledger/registry/schemas/1
-          snapshot="${feed}/snapshots/$(printf '%020d' "${EXPECTED_SEQUENCE}").json"
-          test "sha256:$(sha256sum "${snapshot}" | cut -d ' ' -f 1)" = "${EXPECTED_SNAPSHOT_DIGEST}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "${snapshot}")" = "${EXPECTED_MARKER_COMMIT}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["publication_id"])' "${snapshot}")" = "${GITHUB_RUN_ID}"
-          python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
-          python3 trusted-source/scripts/verify_directory_publication.py \
-            --feed "${feed}" --trusted-keys trusted-source/registry/publication/trusted-keys.json \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${EXPECTED_SEQUENCE}"
-      - name: Copy only validated static files and commit with hooks disabled
-        id: commit
-        env:
-          EXPECTED_LEDGER_COMMIT: ${{ needs.sign.outputs.ledger_commit }}
-          EXPECTED_LEDGER_HEAD: ${{ needs.sign.outputs.ledger_head }}
-          EXISTING_MATERIALIZED_COMMIT: ${{ needs.sign.outputs.materialized_ledger_commit }}
-        run: |
-          if test -n "${EXISTING_MATERIALIZED_COMMIT}"; then
-            test "$(git -C ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_HEAD}"
-          else
-            test "$(git -C ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_COMMIT}"
-          fi
-          if test -n "${EXISTING_MATERIALIZED_COMMIT}"; then
-            git -C ledger fetch --no-tags origin "${EXISTING_MATERIALIZED_COMMIT}"
-            test "$(git -C ledger show -s --format=%P "${EXISTING_MATERIALIZED_COMMIT}")" = "${EXPECTED_LEDGER_COMMIT}"
-            test "$(git -C ledger show -s --format=%B "${EXISTING_MATERIALIZED_COMMIT}")" = "chore(directory): materialize signed production site"
-            git -C ledger merge-base --is-ancestor "${EXISTING_MATERIALIZED_COMMIT}" "${EXPECTED_LEDGER_HEAD}"
-            git -C ledger diff --exit-code "${EXPECTED_LEDGER_COMMIT}" "${EXPECTED_LEDGER_HEAD}" -- registry
-            previous="${EXISTING_MATERIALIZED_COMMIT}"
-            mapfile -t descendants < <(git -C ledger rev-list --reverse --ancestry-path \
-              "${EXISTING_MATERIALIZED_COMMIT}..${EXPECTED_LEDGER_HEAD}")
-            for descendant in "${descendants[@]}"; do
-              test "$(git -C ledger show -s --format=%P "${descendant}")" = "${previous}"
-              mapfile -t changed < <(git -C ledger diff-tree --no-commit-id --name-only -r "${previous}" "${descendant}")
-              test "${#changed[@]}" -gt 0
-              for path in "${changed[@]}"; do
-                [[ "${path}" == discovery/* || "${path}" == security/* ]]
-              done
-              previous="${descendant}"
-            done
-            git -C ledger diff --exit-code
-            git -C ledger diff --cached --exit-code
-          else
-            test "$(git -C ledger rev-parse "${EXPECTED_LEDGER_COMMIT}^")" = "${EXPECTED_LEDGER_HEAD}"
-            rsync -a --checksum --delete --exclude=.git --exclude=registry --exclude=/discovery --exclude=/security "${RUNNER_TEMP}/validated-site/" ledger/
-            git -C ledger diff --exit-code -- registry/schemas/1/snapshots
-            git -C ledger diff --exit-code -- registry
-            git -C ledger diff --exit-code -- discovery
-            git -C ledger diff --exit-code -- security
-            git -C ledger config user.name "uap-directory-publisher[bot]"
-            git -C ledger config user.email "uap-directory-publisher[bot]@users.noreply.github.com"
-            git -C ledger add -A -- . ':!registry' ':!discovery' ':!security'
-            git -C ledger diff --cached --exit-code -- registry/schemas/1/snapshots
-            git -C ledger diff --cached --exit-code -- registry
-            git -C ledger diff --cached --exit-code -- discovery
-            git -C ledger diff --cached --exit-code -- security
-            git -C ledger -c core.hooksPath=/dev/null commit --allow-empty \
-              -m "chore(directory): materialize signed production site"
-            test "$(git -C ledger rev-parse HEAD^)" = "${EXPECTED_LEDGER_COMMIT}"
-          fi
-          echo "ledger_commit=$(git -C ledger rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "publication_commit=${EXISTING_MATERIALIZED_COMMIT:-$(git -C ledger rev-parse HEAD)}" >> "$GITHUB_OUTPUT"
-      - name: Acquire dedicated publisher token
-        id: publisher
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ secrets.DIRECTORY_PUBLISHER_APP_ID }}
-          private-key: ${{ secrets.DIRECTORY_PUBLISHER_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-      - name: Publish the signed and materialized commits with exact CAS
-        id: publish
-        env:
-          PUBLISHER_TOKEN: ${{ steps.publisher.outputs.token }}
-          EXPECTED_LEDGER_COMMIT: ${{ needs.sign.outputs.ledger_commit }}
-          EXPECTED_LEDGER_HEAD: ${{ needs.sign.outputs.ledger_head }}
-          EXPECTED_MARKER_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          EXPECTED_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-          PUBLICATION_ID: ${{ needs.sign.outputs.publication_id }}
-          EXISTING_MATERIALIZED_COMMIT: ${{ needs.sign.outputs.materialized_ledger_commit }}
-          MATERIALIZED_LEDGER_COMMIT: ${{ steps.commit.outputs.ledger_commit }}
-        run: |
-          git -C ledger diff --exit-code
-          git -C ledger diff --cached --exit-code
-          git -C ledger diff --exit-code "${EXPECTED_LEDGER_COMMIT}" HEAD -- registry/schemas/1/snapshots
-          git -C ledger diff --exit-code "${EXPECTED_LEDGER_COMMIT}" HEAD -- registry
-          if test -z "${EXISTING_MATERIALIZED_COMMIT}"; then
-            git -C ledger diff --exit-code "${EXPECTED_LEDGER_COMMIT}" HEAD -- discovery security
-          fi
-          test "$(git -C ledger rev-parse HEAD)" = "${MATERIALIZED_LEDGER_COMMIT}"
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${PUBLISHER_TOKEN}" | base64 -w0)"
-          if test -z "${EXISTING_MATERIALIZED_COMMIT}"; then
-            tag_name="refs/tags/directory-publication-schema-1-sequence-$(printf '%020d' "${EXPECTED_SEQUENCE}")"
-            for attempt in 1 2 3; do
-              authenticated_head="$(git -C ledger ls-remote --refs origin refs/heads/directory-publication-ledger | awk '{print $1}')"
-              [[ "${authenticated_head}" =~ ^[0-9a-f]{40}$ ]]
-              git -C ledger fetch --no-tags origin "${authenticated_head}"
-              live_dir="$(mktemp -d)"
-              git -C ledger worktree add --detach "${live_dir}/ledger" "${authenticated_head}"
-              if test -f "${live_dir}/ledger/discovery/latest.json"; then
-                python3 trusted-source/scripts/verify_discovery_index.py \
-                  --feed "${live_dir}/ledger/discovery" \
-                  --trusted-keys trusted-source/registry/discovery/trusted-keys.json
-              fi
-              if test -f "${live_dir}/ledger/security/latest.json"; then
-                python3 trusted-source/scripts/verify_security_index.py \
-                  --feed "${live_dir}/ledger/security" \
-                  --trusted-keys trusted-source/registry/discovery/trusted-keys.json
-              fi
-              git -C ledger worktree remove --force "${live_dir}/ledger"
-              rmdir "${live_dir}"
-              if GIT_CONFIG_COUNT=1 \
-                GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-                GIT_CONFIG_VALUE_0="${auth_header}" \
-                python3 trusted-source/scripts/directory_publication_cas.py materialize-rebase-publish \
-                  --repo ledger --source "${GITHUB_SHA}" --marker "${EXPECTED_MARKER_COMMIT}" \
-                  --ledger-old "${EXPECTED_LEDGER_HEAD}" \
-                  --prepared-signed "${EXPECTED_LEDGER_COMMIT}" \
-                  --prepared-materialized "${MATERIALIZED_LEDGER_COMMIT}" \
-                  --authenticated-head "${authenticated_head}" --sequence-tag "${tag_name}" \
-                  --publication-id "${PUBLICATION_ID}" --result "${RUNNER_TEMP}/published.json"; then
-                break
-              fi
-              test "${attempt}" -lt 3
-            done
-            signed_final="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["signed"])' "${RUNNER_TEMP}/published.json")"
-            materialized_final="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["materialized"])' "${RUNNER_TEMP}/published.json")"
-            ledger_final="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ledger_head"])' "${RUNNER_TEMP}/published.json")"
-            echo "signed_commit=${signed_final}" >> "$GITHUB_OUTPUT"
-            echo "publication_commit=${materialized_final}" >> "$GITHUB_OUTPUT"
-            echo "ledger_commit=${ledger_final}" >> "$GITHUB_OUTPUT"
-          else
-            GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-            GIT_CONFIG_VALUE_0="${auth_header}" \
-            bash -c '
-            set -o pipefail
-            ledger_ref=refs/heads/directory-publication-ledger
-            for attempt in 1 2 3; do
-              if ! observed="$(git -C ledger ls-remote --refs origin "${ledger_ref}" | awk "{ print \$1 }")"; then continue; fi
-              if test "${observed}" = "${MATERIALIZED_LEDGER_COMMIT}"; then exit 0; fi
-              test "${observed}" = "${EXPECTED_LEDGER_HEAD}" || {
-                echo "materialization ledger conflict: ${observed}" >&2
-                exit 1
-              }
-              git -C ledger -c core.hooksPath=/dev/null push \
-                --force-with-lease="${ledger_ref}:${EXPECTED_LEDGER_HEAD}" \
-                origin "${MATERIALIZED_LEDGER_COMMIT}:${ledger_ref}" || true
-              if ! observed="$(git -C ledger ls-remote --refs origin "${ledger_ref}" | awk "{ print \$1 }")"; then continue; fi
-              if test "${observed}" = "${MATERIALIZED_LEDGER_COMMIT}"; then exit 0; fi
-              test "${observed}" = "${EXPECTED_LEDGER_HEAD}" || {
-                echo "materialization ledger conflict after push: ${observed}" >&2
-                exit 1
-              }
-            done
-            echo "materialization push failed with exact pre-state still present" >&2
-            exit 1
-            '
-          fi
-
-  gate_exact_staged_publication:
-    name: Gate the exact staged publication identity
-    needs: [sign, materialize_site]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      baseline_ledger_commit: ${{ steps.baseline.outputs.commit }}
-    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.materialize_site.outputs.ledger_commit }}
-          path: staged-publication
+          ref: ${{ needs.prepare.outputs.ledger_head }}
+          path: ledger
           fetch-depth: 0
           fetch-tags: true
+          filter: blob:none
+          sparse-checkout: registry
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Source, candidate and digests come from prepare only, never from build_site.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          ref: ${{ github.sha }}
-          path: trusted-source
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+          name: prepared
+          path: prepared
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          python-version: "3.13"
-      - name: Freeze the signed production baseline, never the staged predecessor
-        id: baseline
-        env:
-          SIGNED_LEDGER_COMMIT: ${{ needs.materialize_site.outputs.signed_commit }}
+          name: site
+          path: site
+      - name: Require system tools and a source commit from protected main
         run: |
-          marker=trusted-source/registry/publication/production-marker.json
-          production_ref="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["marker_ref"])' "$marker")"
-          if ! production_refs="$(git -C staged-publication ls-remote --refs origin "$production_ref")"; then
-            echo "Cannot authenticate the current production baseline" >&2
-            exit 1
-          fi
-          baseline="$(printf '%s\n' "$production_refs" | awk '{print $1}')"
-          if test -z "$baseline"; then
-            baseline="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bootstrap_materialized_commit"])' "$marker")"
-          fi
-          [[ "$baseline" =~ ^[0-9a-f]{40}$ ]]
-          git -C staged-publication fetch --no-tags origin "$baseline"
-          git -C staged-publication merge-base --is-ancestor "$baseline" "$SIGNED_LEDGER_COMMIT"
-          echo "commit=$baseline" >> "$GITHUB_OUTPUT"
-      - name: Verify staged bytes and immutable identity before promotion
+          dpkg-query --show python3 openssl git
+          test -z "$(dpkg --verify python3 openssl git)"
+          git -C trusted-source fetch --no-tags origin refs/heads/main
+          git -C trusted-source merge-base --is-ancestor "${SOURCE_COMMIT}" FETCH_HEAD
+      - name: Sign the prepared candidate
         env:
-          EXPECTED_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-          EXPECTED_SNAPSHOT_DIGEST: ${{ needs.sign.outputs.snapshot_digest }}
-          EXPECTED_PUBLICATION_ID: ${{ needs.sign.outputs.publication_id }}
-          EXPECTED_SOURCE_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          EXPECTED_SIGNED_LEDGER_COMMIT: ${{ needs.materialize_site.outputs.signed_commit }}
-          EXPECTED_LEDGER_HEAD: ${{ needs.materialize_site.outputs.ledger_commit }}
-          EXPECTED_PUBLICATION_COMMIT: ${{ needs.materialize_site.outputs.publication_commit }}
+          DIRECTORY_ED25519_PRIVATE_KEY: ${{ secrets.DIRECTORY_ED25519_PRIVATE_KEY }}
+          DIRECTORY_SIGNING_KEY_ID: ${{ vars.DIRECTORY_SIGNING_KEY_ID }}
+          CANDIDATE_DIGEST: ${{ needs.prepare.outputs.candidate_digest }}
+          GENERATED_AT: ${{ needs.prepare.outputs.generated_at }}
+          LEDGER_SEED_COMMIT: ${{ needs.prepare.outputs.seed_commit }}
+          LEDGER_SEQUENCE_FLOOR: ${{ needs.prepare.outputs.sequence_floor }}
         run: |
-          python3 -m pip install --disable-pip-version-check jsonschema==4.26.0
-          test "$(git -C staged-publication rev-parse HEAD)" = "${EXPECTED_LEDGER_HEAD}"
-          test "$(python3 trusted-source/scripts/directory_publication_cas.py staged-lineage-verify \
-            --repo staged-publication --signed "${EXPECTED_SIGNED_LEDGER_COMMIT}" \
-            --current "${EXPECTED_LEDGER_HEAD}")" = "${EXPECTED_PUBLICATION_COMMIT}"
-          tag_name="directory-publication-schema-1-sequence-$(printf '%020d' "${EXPECTED_SEQUENCE}")"
-          test "$(git -C staged-publication rev-parse "refs/tags/${tag_name}^{commit}")" = "${EXPECTED_SIGNED_LEDGER_COMMIT}"
-          feed=staged-publication/registry/schemas/1
-          snapshot_path="snapshots/$(printf '%020d' "${EXPECTED_SEQUENCE}").json"
-          envelope_path="snapshots/$(printf '%020d' "${EXPECTED_SEQUENCE}").envelope.json"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sequence"])' "${feed}/latest.json")" = "${EXPECTED_SEQUENCE}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "${feed}/latest.json")" = "${snapshot_path}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["envelope_path"])' "${feed}/latest.json")" = "${envelope_path}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["publication_id"])' "${feed}/${snapshot_path}")" = "${EXPECTED_PUBLICATION_ID}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "${feed}/${snapshot_path}")" = "${EXPECTED_SOURCE_COMMIT}"
-          test "sha256:$(sha256sum "${feed}/${snapshot_path}" | cut -d ' ' -f 1)" = "${EXPECTED_SNAPSHOT_DIGEST}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sequence"])' "${feed}/${envelope_path}")" = "${EXPECTED_SEQUENCE}"
-          test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_digest"])' "${feed}/${envelope_path}")" = "${EXPECTED_SNAPSHOT_DIGEST}"
-          python3 trusted-source/scripts/verify_directory_publication.py \
-            --feed "${feed}" --trusted-keys trusted-source/registry/publication/trusted-keys.json \
-            --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --minimum-sequence "${EXPECTED_SEQUENCE}"
-          staged_origin="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${EXPECTED_LEDGER_HEAD}/registry/schemas/1"
-          for relative in latest.json "${snapshot_path}" "${envelope_path}"; do
-            for attempt in 1 2 3; do
-              if curl --fail --silent --show-error --location --max-redirs 0 \
-                --output "${RUNNER_TEMP}/public-artifact" "${staged_origin}/${relative}" && \
-                cmp --silent "${feed}/${relative}" "${RUNNER_TEMP}/public-artifact"; then
-                break
-              fi
-              test "${attempt}" -lt 3
-            done
-          done
-      - name: Prove compatibility with the exact released CLI
+          /usr/bin/python3 -I trusted-source/scripts/sign_directory_publication.py \
+            --candidate prepared/candidate.json --candidate-digest "${CANDIDATE_DIGEST}" \
+            --config trusted-source/registry/publication/config.json \
+            --trusted-keys trusted-source/registry/publication/trusted-keys.json \
+            --key-id "${DIRECTORY_SIGNING_KEY_ID}" --ledger ledger --now "${GENERATED_AT}" \
+            --ledger-seed-commit "${LEDGER_SEED_COMMIT}" --ledger-sequence-floor "${LEDGER_SEQUENCE_FLOOR}" \
+            --result signed.json
+      - name: Assemble the signed and materialized commits
         env:
-          AGENTPLUGINS_COMMIT: eb75218c574472169d37a898af65952080d15c99
+          SITE_DIGEST: ${{ needs.build_site.outputs.site_digest }}
+        run: |
+          /usr/bin/python3 -I trusted-source/scripts/publish_directory.py assemble \
+            --ledger ledger --ledger-head "${LEDGER_HEAD}" --source-commit "${SOURCE_COMMIT}" \
+            --snapshot-digest "${SNAPSHOT_DIGEST}" \
+            --trusted-keys trusted-source/registry/publication/trusted-keys.json \
+            --site site/site.tar --site-digest "${SITE_DIGEST}" --output publication.json
+      - name: Gate with the released CLI as an unprivileged user
+        env:
+          RENEWAL: ${{ needs.prepare.outputs.renewal }}
           AGENTPLUGINS_VERSION: 0.1.114
-          EXPECTED_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-          EXPECTED_SNAPSHOT_DIGEST: ${{ needs.sign.outputs.snapshot_digest }}
-          EXPECTED_LEDGER_HEAD: ${{ needs.materialize_site.outputs.ledger_commit }}
+          AGENTPLUGINS_DIGEST: sha256:6994e4d79414c64439aa57acabf001621b2b01d6dfa37fd9d6801f72d3e0a3eb
         run: |
-          release_dir="${RUNNER_TEMP}/agentplugins-release"
-          mkdir -p "${release_dir}"
-          release_origin="https://github.com/777genius/universal-agent-plugins/releases/download/agentplugins-v${AGENTPLUGINS_VERSION}"
-          for asset in "agentplugins_${AGENTPLUGINS_VERSION}_linux_amd64" checksums.txt release-manifest.json; do
-            curl --fail --silent --show-error --location --max-redirs 3 \
-              --output "${release_dir}/${asset}" "${release_origin}/${asset}"
-          done
-          binary="${release_dir}/agentplugins_${AGENTPLUGINS_VERSION}_linux_amd64"
-          chmod +x "${binary}"
-          cd "${release_dir}"
-          test "$(sha256sum "$(basename "${binary}")" | cut -d ' ' -f 1)" = 6994e4d79414c64439aa57acabf001621b2b01d6dfa37fd9d6801f72d3e0a3eb
-          test "$(sha256sum checksums.txt | cut -d ' ' -f 1)" = be77f1b0998879dc728dceda1f0e9ebde9d22569964fa840d8b3b57caadb809c
-          test "$(sha256sum release-manifest.json | cut -d ' ' -f 1)" = 354b2527cc255209d93e1a9ede31412ee1789a83346b72f9ef97d84fee439ca7
-          sha256sum --check checksums.txt --ignore-missing
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          manifest = json.loads(Path("release-manifest.json").read_text())
-          asset = manifest["assets"]["linux-amd64"]
-          binary = Path(asset["file"])
-          assert manifest["schema_version"] == 2
-          assert manifest["tag"] == f"agentplugins-v{os.environ['AGENTPLUGINS_VERSION']}"
-          assert manifest["version"] == os.environ["AGENTPLUGINS_VERSION"]
-          assert manifest["commit"] == os.environ["AGENTPLUGINS_COMMIT"]
-          assert asset["size"] == binary.stat().st_size
-          assert asset["sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest()
-          PY
-          test "$("${binary}" version)" = "agentplugins ${AGENTPLUGINS_VERSION}"
-
-          run_root="${RUNNER_TEMP}/released-cli-directory"
-          mkdir -p "${run_root}"/{home,state,config,cache,tmp,workspace,evidence}
-          mkdir -p "${run_root}/home/.cursor"
-          # Since 0.1.87 a client is selectable only through an editor binary or
-          # desktop application surface; a config directory alone is ambient
-          # evidence and cannot satisfy preflight. Stub the editor on the
-          # fixture PATH exactly as the client detector's own tests do; the
-          # dry-run gate never executes the stub.
-          mkdir -p "${run_root}/bin"
-          printf '#!/bin/sh\nexit 0\n' > "${run_root}/bin/cursor"
-          chmod +x "${run_root}/bin/cursor"
-          origin="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${EXPECTED_LEDGER_HEAD}/registry/schemas/1/"
-          isolated=(env -i PATH="${run_root}/bin:${PATH}" LANG=C.UTF-8 HOME="${run_root}/home" USERPROFILE="${run_root}/home" \
-            XDG_CONFIG_HOME="${run_root}/config" XDG_CACHE_HOME="${run_root}/cache" \
-            AGENTPLUGINS_HOME="${run_root}/state" AGENTPLUGINS_DIRECTORY_ORIGIN="${origin}" \
-            TMPDIR="${run_root}/tmp" GIT_CONFIG_GLOBAL="${run_root}/home/.gitconfig" \
-            GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 CI=true)
-          cd "${run_root}/workspace"
-          "${isolated[@]}" "${binary}" search context7 --format json > "${run_root}/evidence/search.json"
-          "${isolated[@]}" "${binary}" add context7 --dry-run --target cursor --format json > "${run_root}/evidence/add.json"
-          snapshot="${GITHUB_WORKSPACE}/staged-publication/registry/schemas/1/snapshots/$(printf '%020d' "${EXPECTED_SEQUENCE}").json"
-          python3 "${GITHUB_WORKSPACE}/trusted-source/scripts/verify_released_cli_directory_parity.py" \
-            --snapshot "${snapshot}" \
-            --search "${run_root}/evidence/search.json" \
-            --add "${run_root}/evidence/add.json" \
-            --sequence "${EXPECTED_SEQUENCE}" \
-            --snapshot-digest "${EXPECTED_SNAPSHOT_DIGEST}" \
-            --product-id context7 \
-            --cli-version "${AGENTPLUGINS_VERSION}"
-
-  required_catalog_readiness:
-    name: Require fresh catalog-only readiness for this publication
-    needs: [sign, materialize_site, gate_exact_staged_publication]
-    if: ${{ inputs.publication_mode != 'account-runtime-evidence' && needs.sign.result == 'success' && needs.materialize_site.result == 'success' && needs.gate_exact_staged_publication.result == 'success' }}
-    uses: ./.github/workflows/catalog-publication-readiness.yml
-    with:
-      publication_id: ${{ needs.sign.outputs.publication_id }}
-      sequence: ${{ needs.sign.outputs.sequence }}
-      snapshot_digest: ${{ needs.sign.outputs.snapshot_digest }}
-      source_sha: ${{ needs.sign.outputs.marker_commit }}
-      workflow_sha: ${{ github.sha }}
-      signed_ledger_sha: ${{ needs.materialize_site.outputs.signed_commit }}
-      materialized_ledger_sha: ${{ needs.materialize_site.outputs.publication_commit }}
-      baseline_ledger_sha: ${{ needs.gate_exact_staged_publication.outputs.baseline_ledger_commit }}
-    permissions:
-      actions: read
-      attestations: write
-      contents: read
-      id-token: write
-
-  required_stable_launch_evidence:
-    name: Collect explicit account-runtime evidence without deployment
-    needs: [prepare, sign, materialize_site, gate_exact_staged_publication]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publication_mode == 'account-runtime-evidence' && needs.sign.result == 'success' && needs.materialize_site.result == 'success' && needs.gate_exact_staged_publication.result == 'success' && needs.prepare.outputs.launch_approved == 'false' }}
-    uses: ./.github/workflows/live-e2e.yml
-    with:
-      consent: true
-      publication_id: ${{ needs.sign.outputs.publication_id }}
-      publication_sequence: ${{ needs.sign.outputs.sequence }}
-      publication_snapshot_digest: ${{ needs.sign.outputs.snapshot_digest }}
-      publication_source_commit: ${{ needs.sign.outputs.marker_commit }}
-      publication_ledger_commit: ${{ needs.materialize_site.outputs.ledger_commit }}
-      caller_event_name: ${{ github.event_name }}
-      caller_ref: ${{ github.ref }}
-      caller_workflow_ref: ${{ github.workflow_ref }}
-    permissions:
-      actions: read
-      attestations: write
-      contents: read
-      id-token: write
-
-  record_launch_approval:
-    name: Persist evidence and record exact protected launch approval
-    needs: [prepare, sign, materialize_site, gate_exact_staged_publication, required_stable_launch_evidence]
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.publication_mode == 'account-runtime-evidence' && needs.sign.result == 'success' && needs.materialize_site.result == 'success' && needs.gate_exact_staged_publication.result == 'success' && needs.prepare.outputs.launch_approved == 'false' && needs.required_stable_launch_evidence.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: directory-publication
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.materialize_site.outputs.ledger_commit }}
-          path: approved-ledger
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.sign.outputs.main_parent }}
-          path: trusted-source
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.13"
-      - name: Install evidence validation dependencies
-        run: python3 -m pip install --disable-pip-version-check jsonschema==4.26.0
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.required_stable_launch_evidence.outputs.evidence_artifact_name }}
-          path: launch-evidence
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.required_stable_launch_evidence.outputs.attestation_artifact_name }}
-          path: launch-attestation
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.required_stable_launch_evidence.outputs.source_policy_artifact_name }}
-          path: source-policy-evidence
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.required_stable_launch_evidence.outputs.readiness_artifact_name }}
-          path: two-lane-readiness
-      - name: Validate exact launch lineage, bundle, and workflow attestation
-        env:
-          EXPECTED_LEDGER_COMMIT: ${{ needs.materialize_site.outputs.ledger_commit }}
-          EXPECTED_PUBLICATION_COMMIT: ${{ needs.materialize_site.outputs.publication_commit }}
-          EXPECTED_PUBLICATION_ID: ${{ needs.sign.outputs.publication_id }}
-          EXPECTED_PUBLICATION_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-          EXPECTED_SNAPSHOT_DIGEST: ${{ needs.sign.outputs.snapshot_digest }}
-          EXPECTED_SOURCE_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          EXPECTED_MAIN_PARENT: ${{ needs.sign.outputs.main_parent }}
-          EXPECTED_EVIDENCE_DIGEST: ${{ needs.required_stable_launch_evidence.outputs.launch_evidence_digest }}
-          EXPECTED_POLICY_DIGEST: ${{ needs.required_stable_launch_evidence.outputs.source_policy_evidence_digest }}
-          EXPECTED_READINESS_DIGEST: ${{ needs.required_stable_launch_evidence.outputs.readiness_evidence_digest }}
-          EXPECTED_EVIDENCE_RUN_ATTEMPT: ${{ needs.required_stable_launch_evidence.outputs.evidence_run_attempt }}
-          WORKFLOW_SOURCE_DIGEST: ${{ needs.required_stable_launch_evidence.outputs.workflow_source_digest }}
-        run: |
-          test -x /usr/bin/git
-          test -x /usr/bin/gh
-          dpkg-query --show git gh
-          test -z "$(dpkg --verify git gh)"
-          test "$(git -C approved-ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_COMMIT}"
-          test "${WORKFLOW_SOURCE_DIGEST}" = "${{ github.sha }}"
-          python3 trusted-source/scripts/materialize_launch_evidence.py verify-bundle \
-            --artifact-dir launch-evidence --repository "${GITHUB_REPOSITORY}" \
-            --workflow "${GITHUB_REPOSITORY}/.github/workflows/launch-evidence-e2e.yml" \
-            --source-ref refs/heads/main --source-digest "${WORKFLOW_SOURCE_DIGEST}" \
-            --expected-run-id "${GITHUB_RUN_ID}" --expected-run-attempt "${EXPECTED_EVIDENCE_RUN_ATTEMPT}" \
-            --expected-caller-event-name "${{ github.event_name }}" --expected-caller-ref "${{ github.ref }}" \
-            --expected-caller-workflow-ref "${{ github.workflow_ref }}" \
-            --expected-publication-id "${EXPECTED_PUBLICATION_ID}" \
-            --expected-publication-sequence "${EXPECTED_PUBLICATION_SEQUENCE}" \
-            --expected-publication-snapshot-digest "${EXPECTED_SNAPSHOT_DIGEST}" \
-            --expected-publication-source-commit "${EXPECTED_SOURCE_COMMIT}" \
-            --verify-attestation --attestation-bundle launch-attestation/github-attestation.jsonl \
-            --output verified-evidence.json
-          test "$(python3 -c 'import json; print(json.load(open("verified-evidence.json"))["launch_evidence_digest"])')" = "${EXPECTED_EVIDENCE_DIGEST}"
-          test "sha256:$(sha256sum source-policy-evidence/source-policy-conformance.json | cut -d' ' -f1)" = "${EXPECTED_POLICY_DIGEST}"
-          test "sha256:$(sha256sum two-lane-readiness/two-lane-readiness.json | cut -d' ' -f1)" = "${EXPECTED_READINESS_DIGEST}"
-          python3 trusted-source/scripts/build_two_lane_readiness.py \
-            --runtime launch-evidence/launch-evidence.json \
-            --policy source-policy-evidence/source-policy-conformance.json \
-            --uap-sha "${WORKFLOW_SOURCE_DIGEST}" \
-            --directory-ledger-sha "${EXPECTED_LEDGER_COMMIT}" \
-            --publication-id "${EXPECTED_PUBLICATION_ID}" \
-            --publication-sequence "${EXPECTED_PUBLICATION_SEQUENCE}" \
-            --publication-snapshot-digest "${EXPECTED_SNAPSHOT_DIGEST}" \
-            --publication-source-commit "${EXPECTED_SOURCE_COMMIT}" \
-            --schema-version 2 \
-            --completed two-lane-readiness/two-lane-readiness.json
-          python3 trusted-source/registry/publication/launch_approval.py \
-            --repo approved-ledger \
-            --contract trusted-source/registry/publication/launch-approved-marker.json \
-            --repository "${GITHUB_REPOSITORY}" \
-            --environment "directory-publication" \
-            --current-ledger-commit "${EXPECTED_LEDGER_COMMIT}" \
-            --marker-commit "${EXPECTED_PUBLICATION_COMMIT}" \
-            --expected-publication-id "${EXPECTED_PUBLICATION_ID}" \
-            --expected-snapshot-digest "${EXPECTED_SNAPSHOT_DIGEST}" \
-            --expected-source-commit "${EXPECTED_SOURCE_COMMIT}"
-      - name: Create bounded ledger and mechanical main commits
-        env:
-          EXPECTED_LEDGER_COMMIT: ${{ needs.materialize_site.outputs.ledger_commit }}
-          EXPECTED_PUBLICATION_COMMIT: ${{ needs.materialize_site.outputs.publication_commit }}
-          EXPECTED_PUBLICATION_ID: ${{ needs.sign.outputs.publication_id }}
-          EXPECTED_PUBLICATION_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-          EXPECTED_SNAPSHOT_DIGEST: ${{ needs.sign.outputs.snapshot_digest }}
-          EXPECTED_SOURCE_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          EXPECTED_MAIN_PARENT: ${{ needs.sign.outputs.main_parent }}
-          EXPECTED_EVIDENCE_RUN_ATTEMPT: ${{ needs.required_stable_launch_evidence.outputs.evidence_run_attempt }}
-          WORKFLOW_SOURCE_DIGEST: ${{ needs.required_stable_launch_evidence.outputs.workflow_source_digest }}
-        run: |
-          python3 trusted-source/scripts/materialize_launch_evidence.py commit \
-            --uap-sha "${WORKFLOW_SOURCE_DIGEST}" \
-            --artifact-dir launch-evidence --repository "${GITHUB_REPOSITORY}" \
-            --workflow "${GITHUB_REPOSITORY}/.github/workflows/launch-evidence-e2e.yml" \
-            --source-ref refs/heads/main --source-digest "${WORKFLOW_SOURCE_DIGEST}" \
-            --expected-run-id "${GITHUB_RUN_ID}" --expected-run-attempt "${EXPECTED_EVIDENCE_RUN_ATTEMPT}" \
-            --expected-caller-event-name "${{ github.event_name }}" --expected-caller-ref "${{ github.ref }}" \
-            --expected-caller-workflow-ref "${{ github.workflow_ref }}" \
-            --expected-publication-id "${EXPECTED_PUBLICATION_ID}" \
-            --expected-publication-sequence "${EXPECTED_PUBLICATION_SEQUENCE}" \
-            --expected-publication-snapshot-digest "${EXPECTED_SNAPSHOT_DIGEST}" \
-            --expected-publication-source-commit "${EXPECTED_SOURCE_COMMIT}" \
-            --source-repo trusted-source --ledger-repo approved-ledger \
-            --main-parent "${EXPECTED_MAIN_PARENT}" --ledger-parent "${EXPECTED_LEDGER_COMMIT}" \
-            --approval-target "${EXPECTED_PUBLICATION_COMMIT}" \
-            --attestation-bundle launch-attestation/github-attestation.jsonl \
-            --policy-evidence source-policy-evidence/source-policy-conformance.json \
-            --readiness-evidence two-lane-readiness/two-lane-readiness.json \
-            --output persistence.json
-          main_commit="$(python3 -c 'import json; print(json.load(open("persistence.json"))["main_commit"])')"
-          ledger_commit="$(python3 -c 'import json; print(json.load(open("persistence.json"))["ledger_commit"])')"
-          test "$(git -C trusted-source show -s --format=%P "${main_commit}")" = "${EXPECTED_MAIN_PARENT}"
-          test "$(git -C approved-ledger show -s --format=%P "${ledger_commit}")" = "${EXPECTED_LEDGER_COMMIT}"
-          test "$(git -C trusted-source diff --name-only "${EXPECTED_MAIN_PARENT}" "${main_commit}")" = registry/directory.json
-          git -C trusted-source fetch --no-tags ../approved-ledger "${ledger_commit}"
+          curl --fail --silent --show-error --location --max-redirs 3 --retry 3 --output agentplugins \
+            "https://github.com/777genius/universal-agent-plugins/releases/download/agentplugins-v${AGENTPLUGINS_VERSION}/agentplugins_${AGENTPLUGINS_VERSION}_linux_amd64"
+          renewal=()
+          if test "${RENEWAL}" = true; then renewal=(--renewal); fi
+          sudo useradd --system --shell /usr/sbin/nologin uap-gate
+          /usr/bin/python3 -I trusted-source/scripts/publish_directory.py gate \
+            --feed ledger/registry/schemas/1 --user uap-gate --cli agentplugins \
+            --cli-version "${AGENTPLUGINS_VERSION}" --cli-digest "${AGENTPLUGINS_DIGEST}" "${renewal[@]}"
+          sudo pkill -KILL -u uap-gate || true
+      # Minted only after every gate has passed.
       - name: Acquire dedicated publisher token
         id: publisher
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -1474,139 +270,26 @@ jobs:
           private-key: ${{ secrets.DIRECTORY_PUBLISHER_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
-      - name: Atomically persist both refs and approve only the gated ledger
-        env:
-          EXPECTED_LEDGER_COMMIT: ${{ needs.materialize_site.outputs.ledger_commit }}
-          EXPECTED_PUBLICATION_COMMIT: ${{ needs.materialize_site.outputs.publication_commit }}
-          EXPECTED_SOURCE_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          EXPECTED_MAIN_PARENT: ${{ needs.sign.outputs.main_parent }}
-          PUBLISHER_TOKEN: ${{ steps.publisher.outputs.token }}
-        run: |
-          marker_ref="$(python3 -c 'import json; print(json.load(open("trusted-source/registry/publication/launch-approved-marker.json"))["marker_ref"])')"
-          main_commit="$(python3 -c 'import json; print(json.load(open("persistence.json"))["main_commit"])')"
-          ledger_commit="$(python3 -c 'import json; print(json.load(open("persistence.json"))["ledger_commit"])')"
-          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${PUBLISHER_TOKEN}" | base64 -w0)"
-          GIT_CONFIG_COUNT=1 \
-          GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-          GIT_CONFIG_VALUE_0="${auth_header}" \
-          python3 trusted-source/scripts/directory_publication_cas.py evidence-publish \
-            --repo trusted-source --main-old "${EXPECTED_MAIN_PARENT}" --main-new "${main_commit}" \
-            --ledger-old "${EXPECTED_LEDGER_COMMIT}" --ledger-new "${ledger_commit}" \
-            --approval-target "${EXPECTED_PUBLICATION_COMMIT}" \
-            --approval-tag "${marker_ref}"
-
-  gate_launch_approval:
-    name: Require protected launch approval for this ledger lineage
-    needs: [prepare, sign, materialize_site, gate_exact_staged_publication, required_stable_launch_evidence, record_launch_approval]
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.publication_mode == 'account-runtime-evidence' && needs.sign.result == 'success' && needs.materialize_site.result == 'success' && needs.gate_exact_staged_publication.result == 'success' && ((needs.prepare.outputs.launch_approved == 'false' && needs.required_stable_launch_evidence.result == 'success' && needs.record_launch_approval.result == 'success') || (needs.prepare.outputs.launch_approved == 'true' && needs.required_stable_launch_evidence.result == 'skipped' && needs.record_launch_approval.result == 'skipped')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.materialize_site.outputs.ledger_commit }}
-          path: current-ledger
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: trusted-source
-          persist-credentials: false
-      - name: Reject missing, stale, replayed, or cross-lineage marker
-        env:
-          EXPECTED_LEDGER_COMMIT: ${{ needs.materialize_site.outputs.ledger_commit }}
-        run: |
-          marker_ref="$(python3 -c 'import json; print(json.load(open("trusted-source/registry/publication/launch-approved-marker.json"))["marker_ref"])')"
-          git -C current-ledger fetch --no-tags --force origin "${marker_ref}:${marker_ref}"
-          test "$(git -C current-ledger rev-parse HEAD)" = "${EXPECTED_LEDGER_COMMIT}"
-          python3 trusted-source/registry/publication/launch_approval.py \
-            --repo current-ledger \
-            --contract trusted-source/registry/publication/launch-approved-marker.json \
-            --repository "${GITHUB_REPOSITORY}" \
-            --environment "directory-publication" \
-            --current-ledger-commit "${EXPECTED_LEDGER_COMMIT}"
-
-  promotion_intent:
-    name: Record owner-approved, evidence-bound promotion intent
-    needs: [sign, materialize_site, gate_exact_staged_publication, required_catalog_readiness]
-    if: ${{ always() && inputs.publication_mode != 'account-runtime-evidence' && needs.sign.result == 'success' && needs.materialize_site.result == 'success' && needs.gate_exact_staged_publication.result == 'success' && needs.required_catalog_readiness.result == 'success' && needs.required_catalog_readiness.outputs.run_attempt == github.run_attempt }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: directory-publication
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: trusted-source
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.materialize_site.outputs.publication_commit }}
-          path: intent-ledger
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: catalog-readiness-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: readiness-evidence
-      - name: Rehash the exact gated readiness bytes and require protected intent policy
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EXPECTED_DIGEST: ${{ needs.required_catalog_readiness.outputs.readiness_evidence_digest }}
-          EXPECTED_SIGNED_COMMIT: ${{ needs.materialize_site.outputs.signed_commit }}
-          EXPECTED_MATERIALIZED_COMMIT: ${{ needs.materialize_site.outputs.publication_commit }}
-        run: |
-          [[ "${EXPECTED_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          test -f readiness-evidence/catalog-readiness.json
-          test ! -L readiness-evidence/catalog-readiness.json
-          test -f readiness-evidence/source-policy-conformance.json
-          test ! -L readiness-evidence/source-policy-conformance.json
-          test "$(find readiness-evidence -mindepth 1 -print | LC_ALL=C sort)" = $'readiness-evidence/catalog-readiness.json\nreadiness-evidence/source-policy-conformance.json'
-          test "sha256:$(sha256sum readiness-evidence/catalog-readiness.json | cut -d ' ' -f 1)" = "${EXPECTED_DIGEST}"
-          test "$(git -C intent-ledger rev-parse HEAD)" = "${EXPECTED_MATERIALIZED_COMMIT}"
-          test "$(git -C intent-ledger rev-parse HEAD^)" = "${EXPECTED_SIGNED_COMMIT}"
-          python3 trusted-source/scripts/pages_compositor.py require-intent-policy \
-            --repository "${GITHUB_REPOSITORY}"
-      - name: Acquire dedicated publisher token
-        id: publisher
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ secrets.DIRECTORY_PUBLISHER_APP_ID }}
-          private-key: ${{ secrets.DIRECTORY_PUBLISHER_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-      - name: Create only the immutable intent for the exact gated publication
+          permission-contents: write
+      - name: Move the ledger, sequence tag and production tag together
         env:
           PUBLISHER_TOKEN: ${{ steps.publisher.outputs.token }}
-          MATERIALIZED_COMMIT: ${{ needs.materialize_site.outputs.publication_commit }}
-          SIGNED_COMMIT: ${{ needs.materialize_site.outputs.signed_commit }}
-          PUBLICATION_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-          PUBLICATION_ID: ${{ needs.sign.outputs.publication_id }}
-          SNAPSHOT_DIGEST: ${{ needs.sign.outputs.snapshot_digest }}
-          READINESS_DIGEST: ${{ needs.required_catalog_readiness.outputs.readiness_evidence_digest }}
         run: |
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${PUBLISHER_TOKEN}" | base64 -w0)"
           GIT_CONFIG_COUNT=1 \
           GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
           GIT_CONFIG_VALUE_0="${auth_header}" \
-          python3 trusted-source/scripts/directory_publication_cas.py promotion-intent-publish \
-            --repo intent-ledger --materialized "${MATERIALIZED_COMMIT}" \
-            --signed "${SIGNED_COMMIT}" --sequence "${PUBLICATION_SEQUENCE}" \
-            --publication-id "${PUBLICATION_ID}" --snapshot-digest "${SNAPSHOT_DIGEST}" \
-            --readiness-digest "${READINESS_DIGEST}"
+          /usr/bin/python3 -I trusted-source/scripts/publish_directory.py push \
+            --ledger ledger --remote origin --publication publication.json
 
   deploy:
-    name: Compose and deploy latest approved Directory plus current feeds
-    needs: [promotion_intent]
-    if: ${{ needs.promotion_intent.result == 'success' }}
+    name: Compose and deploy the current Directory plus current feeds
+    needs: [prepare, publish]
+    # A push or dispatch with nothing to publish still repairs Pages. The daily
+    # run then leaves that to the compositor's own six-hour schedule.
+    if: >-
+      ${{ !cancelled() && (needs.publish.result == 'success'
+      || (needs.prepare.outputs.publish == 'false' && github.event_name != 'schedule')) }}
     uses: ./.github/workflows/pages-production-compositor.yml
     secrets: inherit
     permissions:
@@ -1616,14 +299,14 @@ jobs:
       pages: write
       id-token: write
 
-  observe_production_latest:
-    name: Observe exact production latest after deployment
-    needs: [sign, materialize_site, deploy]
-    if: ${{ needs.deploy.result == 'success' && needs.deploy.outputs.marker_status != 'superseded' && needs.deploy.outputs.directory_commit == needs.materialize_site.outputs.publication_commit }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
+  verify_live:
+    name: Verify the live signed sequence
+    needs: [prepare, deploy]
+    if: >-
+      ${{ !cancelled() && (needs.deploy.result == 'success'
+      || (needs.deploy.result == 'skipped' && needs.prepare.outputs.publish == 'false')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1632,47 +315,38 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
-      - name: Reacquire and verify production latest
+      - run: python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
+      - name: Observe the published or current sequence
         env:
-          PUBLICATION_ID: ${{ needs.sign.outputs.publication_id }}
-          PUBLICATION_SEQUENCE: ${{ needs.sign.outputs.sequence }}
-          PUBLICATION_SNAPSHOT_DIGEST: ${{ needs.sign.outputs.snapshot_digest }}
-          PUBLICATION_SOURCE_COMMIT: ${{ needs.sign.outputs.marker_commit }}
-          PUBLICATION_LEDGER_COMMIT: ${{ needs.deploy.outputs.directory_commit }}
+          SEQUENCE: ${{ needs.prepare.outputs.sequence }}
         run: |
-          python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
-          python3 scripts/observe_production_latest.py \
-            --publication-id "$PUBLICATION_ID" --publication-sequence "$PUBLICATION_SEQUENCE" \
-            --publication-snapshot-digest "$PUBLICATION_SNAPSHOT_DIGEST" \
-            --publication-source-commit "$PUBLICATION_SOURCE_COMMIT" \
-            --publication-ledger-commit "$PUBLICATION_LEDGER_COMMIT" \
-            --output "$RUNNER_TEMP/production-latest.json"
-          (cd "$RUNNER_TEMP" && sha256sum production-latest.json > production-latest.SHA256SUMS)
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: production-latest-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/production-latest.json
-            ${{ runner.temp }}/production-latest.SHA256SUMS
-          if-no-files-found: error
-          retention-days: 30
-          overwrite: false
+          # Pages lets its CDN cache the pointer for ten minutes.
+          for _ in {1..12}; do
+            if python3 scripts/observe_directory_publication.py \
+              --origin https://777genius.github.io/universal-agent-plugins-registry/registry/schemas/1 \
+              --trusted-keys registry/publication/trusted-keys.json \
+              --minimum-sequence "${SEQUENCE}" --attempts 1 --output "${RUNNER_TEMP}/directory.json"; then
+              exit 0
+            fi
+            sleep 60
+          done
+          exit 1
 
-  report_superseded_directory:
-    name: Report Directory publication superseded by a newer approved intent
-    needs: [materialize_site, deploy]
-    if: ${{ needs.deploy.result == 'success' && (needs.deploy.outputs.marker_status == 'superseded' || needs.deploy.outputs.directory_commit != needs.materialize_site.outputs.publication_commit) }}
-    runs-on: ubuntu-latest
+  keepalive:
+    name: Keep scheduled workflows enabled
+    # GitHub disables cron after 60 days without repository activity, and this
+    # workflow no longer commits to main. A manually disabled workflow stays off.
+    if: github.event_name != 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      actions: write
     steps:
-      - name: Record the actual deployed Directory identity
-        env:
-          OWN_PUBLICATION_COMMIT: ${{ needs.materialize_site.outputs.publication_commit }}
-          DEPLOYED_DIRECTORY_COMMIT: ${{ needs.deploy.outputs.directory_commit }}
-          MARKER_STATUS: ${{ needs.deploy.outputs.marker_status }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOWS: repos/${{ github.repository }}/actions/workflows
         run: |
-          echo "This Directory publication was superseded by a newer approved intent or marker."
-          echo "Own materialized commit: ${OWN_PUBLICATION_COMMIT}"
-          echo "Directory commit selected by the Pages compositor: ${DEPLOYED_DIRECTORY_COMMIT}"
-          echo "Production marker result: ${MARKER_STATUS}"
+          gh api --paginate "${WORKFLOWS}?per_page=100" --jq '.workflows[]
+            | select(.path | startswith(".github/workflows/"))
+            | select(.state == "active" or .state == "disabled_inactivity") | .id' |
+            xargs -I{} gh api --silent --method PUT "${WORKFLOWS}/{}/enable"

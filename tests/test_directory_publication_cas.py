@@ -10,8 +10,6 @@ import time
 import unittest
 from pathlib import Path
 
-import yaml
-
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -840,52 +838,6 @@ class BarePublicationCasTests(unittest.TestCase):
             approval_target=self.source, approval_tag=APPROVAL_TAG,
         ), "published")
         self.assertFalse(sentinel.exists())
-
-
-class MarkerBindingContractTests(unittest.TestCase):
-    def test_materialization_archive_guard_is_valid_and_rejects_reserved_paths(self) -> None:
-        workflow = yaml.load(
-            (ROOT / ".github" / "workflows" / "directory-publication.yml").read_text(),
-            Loader=yaml.BaseLoader,
-        )
-        verify = next(
-            step for step in workflow["jobs"]["materialize_site"]["steps"]
-            if step.get("name") == "Reject unsafe archive entries and verify the artifact"
-        )
-        guard_line = next(
-            line.strip() for line in verify["run"].splitlines()
-            if "seen[path]++" in line
-        )
-        program = guard_line.split("awk '", 1)[1].split("' ", 1)[0]
-
-        safe = subprocess.run(
-            ["awk", program], input="index.html\nassets/app.css\n", text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        self.assertEqual(safe.returncode, 0, safe.stderr)
-        for unsafe in (".github/workflows/publish.yml\n", "assets/App.css\nassets/app.css\n"):
-            rejected = subprocess.run(
-                ["awk", program], input=unsafe, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
-
-            self.assertNotEqual(rejected.returncode, 0)
-    def test_candidate_release_site_and_materialization_bind_to_marker(self) -> None:
-        workflow_path = ROOT / ".github" / "workflows" / "directory-publication.yml"
-        workflow_text = workflow_path.read_text()
-        workflow = yaml.load(workflow_text, Loader=yaml.BaseLoader)
-        candidate = next(step for step in workflow["jobs"]["prepare"]["steps"] if step.get("id") == "candidate")
-        self.assertEqual(candidate["env"]["SOURCE_COMMIT"], "${{ steps.marker.outputs.commit }}")
-        self.assertIn('--source-tree-commit "${SOURCE_TREE_COMMIT}"', candidate["run"])
-        build_artifact = next(step for step in workflow["jobs"]["build_site"]["steps"] if step.get("id") == "artifact")
-        self.assertEqual(build_artifact["env"]["SOURCE_COMMIT"], "${{ needs.sign.outputs.marker_commit }}")
-        materialize_verify = next(step for step in workflow["jobs"]["materialize_site"]["steps"] if step.get("name") == "Reject unsafe archive entries and verify the artifact")
-        self.assertEqual(materialize_verify["env"]["EXPECTED_SOURCE_COMMIT"], "${{ needs.sign.outputs.marker_commit }}")
-        marker = next(step for step in workflow["jobs"]["build_site"]["steps"] if step.get("name") == "Recreate the unpublished source marker locally")
-        self.assertIn('test "$(python3 scripts/directory_publication_cas.py marker', marker["run"])
-        self.assertIn('git checkout --detach "${MARKER_COMMIT}"', marker["run"])
-        preparer = (ROOT / "scripts" / "prepare_directory_publication.py").read_text()
-        self.assertIn('package_source["revision"] = source_commit', preparer)
 
 
 if __name__ == "__main__":
