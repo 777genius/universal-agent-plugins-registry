@@ -161,15 +161,15 @@ class PublishDirectoryTests(unittest.TestCase):
         signed = self.signed_snapshot()
         self.assertEqual(output.read_bytes(), signed.read_bytes())
         self.assertEqual(printed, {
-            "publish": "true", "renewal": "false", "snapshot_digest": publication.sha256_digest(signed.read_bytes()),
+            "publish": "true", "sequence": "2", "renewal": "false", "snapshot_digest": publication.sha256_digest(signed.read_bytes()),
         })
 
     def test_unchanged_content_is_published_only_as_a_timely_renewal(self) -> None:
         for publication_id, now, expected in (
-            ("run-2", "2026-08-27T00:00:00Z", {"publish": "false"}),  # First weekly run: 23 days left.
-            ("run-2", "2026-09-03T00:00:00Z", {"publish": "true", "renewal": "true"}),  # Second: 16 days left.
-            ("run-2", "2026-09-25T00:00:00Z", {"publish": "true", "renewal": "true"}),  # Even after expiry.
-            ("run-1", "2026-09-03T00:00:00Z", {"publish": "false"}),  # Rerun of the run that published sequence 1.
+            ("run-2", "2026-08-27T00:00:00Z", {"publish": "false", "sequence": "1"}),  # 23 days left.
+            ("run-2", "2026-08-31T00:00:00Z", {"publish": "true", "sequence": "2", "renewal": "true"}),  # 19 days left.
+            ("run-2", "2026-09-25T00:00:00Z", {"publish": "true", "sequence": "2", "renewal": "true"}),  # Even after expiry.
+            ("run-1", "2026-09-03T00:00:00Z", {"publish": "false", "sequence": "1"}),  # Rerun of the run that published sequence 1.
         ):
             with self.subTest(publication_id=publication_id, now=now):
                 printed, output = self.build(publication_id, now)
@@ -306,12 +306,12 @@ class PublicationWorkflowTests(unittest.TestCase):
         cls.workflow = yaml.load(cls.text, Loader=yaml.BaseLoader)
         cls.jobs = cls.workflow["jobs"]
 
-    def test_the_flow_has_four_ordered_jobs_and_no_retired_mode(self) -> None:
+    def test_the_flow_has_ordered_jobs_and_no_retired_mode(self) -> None:
         self.assertEqual(set(self.workflow["on"]), {"push", "schedule", "workflow_dispatch"})
         self.assertEqual(set(self.workflow["on"]["workflow_dispatch"]["inputs"]), {"force"})
         self.assertEqual({name: job.get("needs") for name, job in self.jobs.items()}, {
             "prepare": None, "build_site": "prepare", "publish": ["prepare", "build_site"],
-            "deploy": ["prepare", "publish"], "keepalive": None,
+            "deploy": ["prepare", "publish"], "verify_live": ["prepare", "deploy"], "keepalive": None,
         })
         # A skipped build_site also skips publish, which keeps its implicit success().
         self.assertEqual(self.jobs["build_site"]["if"], "needs.prepare.outputs.publish == 'true'")
@@ -320,8 +320,22 @@ class PublicationWorkflowTests(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/main'", self.jobs[name]["if"])
         self.assertEqual(
             self.jobs["deploy"]["if"],
-            "${{ !cancelled() && (needs.publish.result == 'success' || needs.prepare.outputs.publish == 'false') }}",
+            "${{ !cancelled() && (needs.publish.result == 'success' "
+            "|| (needs.prepare.outputs.publish == 'false' && github.event_name != 'schedule')) }}",
         )
+
+    def test_the_daily_run_verifies_the_live_sequence_without_secrets(self) -> None:
+        self.assertEqual(self.workflow["on"]["schedule"], [{"cron": "17 4 * * *"}])
+        verify = self.jobs["verify_live"]
+        self.assertEqual(
+            verify["if"],
+            "${{ !cancelled() && (needs.deploy.result == 'success' "
+            "|| (needs.deploy.result == 'skipped' && needs.prepare.outputs.publish == 'false')) }}",
+        )
+        observe = verify["steps"][-1]
+        self.assertEqual(observe["env"], {"SEQUENCE": "${{ needs.prepare.outputs.sequence }}"})
+        self.assertIn("scripts/observe_directory_publication.py", observe["run"])
+        self.assertIn('--minimum-sequence "${SEQUENCE}"', observe["run"])
 
     def test_only_publish_reads_secrets_and_each_secret_reaches_one_step(self) -> None:
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})

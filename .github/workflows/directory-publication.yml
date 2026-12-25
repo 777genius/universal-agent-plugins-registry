@@ -1,6 +1,6 @@
 name: Signed Directory publication
 
-# prepare -> build_site -> publish -> deploy. Nothing reaches the ledger until
+# prepare -> build_site -> publish -> deploy -> verify_live. Nothing reaches the ledger until
 # the last step of publish moves the ledger, the sequence tag and the production
 # tag in one atomic push, so a failed run leaves nothing to resume: rerun it or
 # start a new one. main is never pushed. See registry/publication/README.md.
@@ -13,7 +13,7 @@ on:
       - "registry/publication/config.json"
       - "registry/publication/trusted-keys.json"
   schedule:
-    - cron: "17 4 * * 1"
+    - cron: "17 4 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -54,6 +54,7 @@ jobs:
       ledger_head: ${{ steps.ledger.outputs.ledger_head }}
       seed_commit: ${{ steps.ledger.outputs.seed_commit }}
       sequence_floor: ${{ steps.ledger.outputs.sequence_floor }}
+      sequence: ${{ steps.prepare.outputs.sequence }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -284,8 +285,11 @@ jobs:
   deploy:
     name: Compose and deploy the current Directory plus current feeds
     needs: [prepare, publish]
-    # Also runs when nothing had to be published, so that a rerun repairs Pages.
-    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.prepare.outputs.publish == 'false') }}
+    # A push or dispatch with nothing to publish still repairs Pages. The daily
+    # run then leaves that to the compositor's own six-hour schedule.
+    if: >-
+      ${{ !cancelled() && (needs.publish.result == 'success'
+      || (needs.prepare.outputs.publish == 'false' && github.event_name != 'schedule')) }}
     uses: ./.github/workflows/pages-production-compositor.yml
     secrets: inherit
     permissions:
@@ -294,6 +298,39 @@ jobs:
       deployments: read
       pages: write
       id-token: write
+
+  verify_live:
+    name: Verify the live signed sequence
+    needs: [prepare, deploy]
+    if: >-
+      ${{ !cancelled() && (needs.deploy.result == 'success'
+      || (needs.deploy.result == 'skipped' && needs.prepare.outputs.publish == 'false')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - run: python3 -m pip install --disable-pip-version-check cryptography==46.0.3 jsonschema==4.26.0
+      - name: Observe the published or current sequence
+        env:
+          SEQUENCE: ${{ needs.prepare.outputs.sequence }}
+        run: |
+          # Pages lets its CDN cache the pointer for ten minutes.
+          for _ in {1..12}; do
+            if python3 scripts/observe_directory_publication.py \
+              --origin https://777genius.github.io/universal-agent-plugins-registry/registry/schemas/1 \
+              --trusted-keys registry/publication/trusted-keys.json \
+              --minimum-sequence "${SEQUENCE}" --attempts 1 --output "${RUNNER_TEMP}/directory.json"; then
+              exit 0
+            fi
+            sleep 60
+          done
+          exit 1
 
   keepalive:
     name: Keep scheduled workflows enabled

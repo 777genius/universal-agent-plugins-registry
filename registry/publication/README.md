@@ -214,14 +214,16 @@ Before enabling `.github/workflows/directory-publication.yml`:
    directly to `main`.
    The separate `main` immutability guard must block deletion and force pushes,
    require linear history, and have **no bypass actors**.
-4. Create the `directory-publication` environment, prevent administrator bypass,
-   and restrict it to protected `main`. It holds the environment secrets
+4. Create the `directory-publication` environment and restrict it to protected
+   branches. That restriction and the review of `main` are its only protection:
+   it has no required reviewers, and administrators can bypass its rules. It
+   holds the environment secrets
    `DIRECTORY_ED25519_PRIVATE_KEY` (the base64 32-byte seed),
    `DIRECTORY_PUBLISHER_APP_ID` and `DIRECTORY_PUBLISHER_APP_PRIVATE_KEY`. Only
    the `publish` job and the compositor's marker job name this environment. Set
    the variable `DIRECTORY_SIGNING_KEY_ID` to the reviewed key ID. Never use
-   repository-level copies of these secrets. A required reviewer is optional: a
-   waiting approval delays renewals and holds the publication queue. The
+   repository-level copies of these secrets. Do not add a required reviewer: a
+   waiting approval would delay renewals and hold the publication queue. The
    `directory-publication-materialization` environment is unused and is kept
    only for rollback.
 5. `directory-publication-ledger` was initialized once from the Pages seed tree;
@@ -253,15 +255,15 @@ browser pages.
 ## Operation and recovery
 
 `directory-publication.yml` runs after a push to `main` that changes a plugin,
-the Directory or its trust files, every Monday, and on manual dispatch. Runs
+the Directory or its trust files, every day, and on manual dispatch. Runs
 queue; none is dropped or cancelled. Each run has these jobs:
 
 1. `prepare` (no secrets, no npm) takes the current tip of `main` and the
    sequence floor from the immutable tags, verifies packages and evidence, and
    builds the exact unsigned snapshot. If the content equals the current
    publication and at least 20 days of validity remain, nothing is published.
-   A 30-day snapshot is therefore renewed by the second weekly run, which leaves
-   two more weekly runs to retry a failed renewal.
+   The daily run therefore renews a 30-day snapshot after about 10 days, and a
+   failing renewal is retried daily for about 20 days before it expires.
 2. `build_site` runs npm on those snapshot bytes. Its output is untrusted: later
    jobs take only the site archive from it.
 3. `publish` is the only job with secrets. It installs no npm or Python package
@@ -275,8 +277,11 @@ queue; none is dropped or cancelled. Each run has these jobs:
    ledger, creates the sequence tag and moves the production tag. If Discovery
    or Security appended first, the same signed and site bytes are rebuilt on the
    new head. `main` is never pushed.
-4. `deploy` calls the Pages compositor. It also runs when nothing had to be
-   published, so that any run repairs a stale Pages site.
+4. `deploy` calls the Pages compositor. A push or dispatch with nothing to
+   publish still deploys, to repair a stale site. A daily run does not: the
+   compositor has its own six-hour schedule.
+5. `verify_live` (no secrets) requires Pages to serve the published sequence, or
+   the current one if nothing was published, with a valid signature.
 
 `source_commit` is the published commit of `main`. Snapshots up to sequence 51
 name a generated marker commit instead; those commits stay in `main` history.
@@ -304,8 +309,23 @@ Do not rerun a run that started before this flow was introduced: it uses the
 workflow of its own commit, which pushes to `main` and stages a sequence.
 
 GitHub disables cron workflows in a public repository after 60 days without
-repository activity. The weekly `keepalive` job re-enables every workflow that is
+repository activity. The daily `keepalive` job re-enables every workflow that is
 active or was disabled for inactivity, and leaves manually disabled ones alone.
+
+### Renewing when `main` cannot be published
+
+Changed content must pass `prepare` and the full gate, so while it fails the
+current snapshot is not renewed either, and clients reject it after it expires.
+Nothing can sign around these checks: the seed exists only in the environment.
+If a fix will not land in time, make `main` match the published content again:
+
+1. Read `source_commit` from the live snapshot and compare
+   `git diff <source_commit> origin/main -- plugins registry/directory.json`.
+2. Revert the failing changes, and everything else in that diff, through a pull
+   request. The content is then unchanged, so with less than 20 days left the
+   next run renews it, and its gate downloads no upstream package.
+3. Dispatch without `force`, which would require the full gate again. Reapply
+   the reverted changes after the renewal.
 
 ### Checks that no longer gate publication
 
@@ -349,12 +369,9 @@ closed. After Pages succeeds, a separate protected job checks that exact
 run/attempt's successful Pages deployment receipt and advances the production
 marker monotonically; a late older marker job reports superseded rather than
 rolling it back. A Directory publication has already moved the marker in its own
-push, so this job then has nothing to do and is skipped. This marker job
-does not hold the Pages lock, but its owner
-approval can delay feed observers even though Pages is already live. Marker
-jobs use a separate bounded FIFO queue so an approval wait never holds the
-Pages lock or blocks feed signing. Operators should inspect and resolve old
-waiting marker approvals rather than allowing that queue to grow. Staged ledger
+push, so this job then has nothing to do and is skipped. Marker jobs do not hold
+the Pages lock and use a separate bounded FIFO queue, so a waiting one never
+blocks a deployment or feed signing. Staged ledger
 `HEAD` is never treated as production by itself.
 
 ### Durable Pages deployment checkpoint

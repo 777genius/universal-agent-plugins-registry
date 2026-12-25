@@ -23,8 +23,8 @@ from sequence_boundaries import parse_public_sequence
 from sign_directory_publication import build_snapshot, validate_bound_candidate
 
 CONTENT_FIELDS = ("products", "distributions", "evidence", "revocations")
-# A 30-day snapshot is renewed by the second weekly run, so two more weekly
-# runs can still retry a failed renewal before it expires.
+# The daily run renews a 30-day snapshot after about 10 days, so a failing
+# renewal is retried daily for about 20 days before the snapshot expires.
 RENEW_WITHIN = timedelta(days=20)
 
 
@@ -72,6 +72,7 @@ def main() -> int:
         print(f"directory-snapshot: {error}", file=sys.stderr)
         return 1
     print(f"publish={str(publish).lower()}")
+    print(f"sequence={json.loads(snapshot)['sequence'] if publish else previous['sequence']}")
     if publish:
         print(f"renewal={str(renewal).lower()}")
         print(f"snapshot_digest={sha256_digest(snapshot)}")
