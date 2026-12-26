@@ -826,6 +826,9 @@ class DiscoveryIndexTests(unittest.TestCase):
 
     def test_repository_heads_are_resolved_in_bounded_graphql_batches(self):
         class BatchedAPI:
+            # An empty repository and a SHA-256 one.
+            unpinnable = {"repo-049": None, "repo-050": {"target": {"oid": "a" * 64}}}
+
             def __init__(self):
                 self.calls: list[dict[str, object]] = []
 
@@ -838,7 +841,8 @@ class DiscoveryIndexTests(unittest.TestCase):
                         "nameWithOwner": f"owner/{variables[f'name{index}']}",
                         "isPrivate": False, "isArchived": False, "stargazerCount": index,
                         "pushedAt": "2026-08-27T00:00:00Z", "updatedAt": "2026-08-27T00:00:00Z",
-                        "defaultBranchRef": {"target": {"oid": f"{offset + index:040x}"}},
+                        "defaultBranchRef": self.unpinnable.get(
+                            variables[f"name{index}"], {"target": {"oid": f"{offset + index:040x}"}}),
                     }
                     for index in range(count)
                 }
@@ -849,7 +853,7 @@ class DiscoveryIndexTests(unittest.TestCase):
         self.assertEqual(len(api.calls), 2)
         self.assertEqual([len(call) for call in api.calls], [100, 2])
         self.assertEqual(set(states), set(repositories))
-        self.assertTrue(all(state["available"] for state in states.values()))
+        self.assertEqual([name for name, state in states.items() if not state["available"]], ["owner/repo-049", "owner/repo-050"])
 
     def test_repository_lookup_preserves_github_owner_and_name_casing(self):
         class CasingAPI:

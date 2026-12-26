@@ -518,8 +518,11 @@ def repository_states(api: GitHubAPI, repositories: list[str],
             revision = target.get("oid") if isinstance(target, dict) else None
             require(isinstance(full_name, str) and REPOSITORY_RE.fullmatch(full_name) is not None,
                     f"{repository}: canonical repository identity is invalid")
-            require(isinstance(revision, str) and SHA_RE.fullmatch(revision) is not None,
-                    f"{repository}: default head is not a full SHA")
+            if not isinstance(revision, str) or SHA_RE.fullmatch(revision) is None:
+                # An empty repository has no head, and a SHA-256 repository has
+                # one the catalog cannot pin. Neither may fail the whole run.
+                batch_states[repository] = {"repository": repository, "available": False}
+                continue
             updated = metadata.get("pushedAt") or metadata.get("updatedAt")
             parse_timestamp(updated, f"{repository}.updated_at")
             stars = metadata.get("stargazerCount")
@@ -1011,7 +1014,7 @@ def build_candidate(*, api: GitHubAPI, config: dict[str, Any], mode: str, genera
                 identity = record_identity(repository_name, package_path)
                 if identity in records:
                     records[identity] = {**records[identity], "availability": "unavailable"}
-            diagnostics.append({"kind": "unavailable", "repository": repository_name, "path": "", "error": "repository is archived or no longer public"})
+            diagnostics.append({"kind": "unavailable", "repository": repository_name, "path": "", "error": "repository is archived, not public or has no pinnable default commit"})
             continue
         canonical_repository = state["repository"]
         transferred = canonical_repository != repository_name.casefold()
