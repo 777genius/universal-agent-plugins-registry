@@ -1,0 +1,1 @@
+{"algorithm":"Ed25519","envelope_schema_version":1,"key_id":"uap-discovery-2026-01","sequence":123,"signature":"F2XSv9qogbsxq7YHSQ48W+YsgYWRJzGVn1ufXz/WyWaQ1zID+czJhhbQSH2KOqXSsOscrYD8aak7Jf62h+N+AA==","signature_domain":"UAP-SECURITY-INDEX-ED25519-V1","snapshot_digest":"sha256:609caaeb555cbc5b35b2910d80485cc9935dc69259253a3b93ecec71d14f77e9","snapshot_schema_version":1}
