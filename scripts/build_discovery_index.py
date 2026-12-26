@@ -792,14 +792,27 @@ def candidate_paths(items: list[dict[str, Any]]) -> tuple[dict[str, set[str]], l
 
 
 def retained_paths(previous_records: list[dict[str, Any]], found: dict[str, set[str]]) -> dict[str, set[str]]:
-    """Published package paths plus found ones, one key per repository."""
-    paths: dict[str, set[str]] = {}
+    """Published and found paths, one repository key and one path per record identity.
+
+    A spelling that only search reports replaces the published one, so a
+    case-only rename never yields two packages with the same identity.
+    """
     names: dict[str, str] = {}
+    spelled: dict[str, tuple[str, str]] = {}
     for record in previous_records:
         name = names.setdefault(record["repository"].casefold(), record["repository"])
-        paths.setdefault(name, set()).add(record["package_path"])
+        spelled[record_identity(name, record["package_path"])] = (name, record["package_path"])
+    variants: dict[str, tuple[str, set[str]]] = {}
     for repository, package_paths in found.items():
-        paths.setdefault(names.get(repository.casefold(), repository), set()).update(package_paths)
+        name = names.setdefault(repository.casefold(), repository)
+        for path in package_paths:
+            variants.setdefault(record_identity(name, path), (name, set()))[1].add(path)
+    for identity, (name, spellings) in variants.items():
+        if identity not in spelled or spelled[identity][1] not in spellings:
+            spelled[identity] = (name, min(spellings))
+    paths: dict[str, set[str]] = {}
+    for name, path in spelled.values():
+        paths.setdefault(name, set()).add(path)
     return paths
 
 
@@ -879,10 +892,9 @@ def acquire_candidate(*, api, config, mode, previous_records, progress=None, che
         items = [by_identity[key] for key in sorted(by_identity)]
         partitions.sort(key=lambda item: (item["query"], item["size_min"], item["size_max"]))
         paths, diagnostics = candidate_paths(items)
-        if effective_mode == "discover":
-            # The search may be partial: everything already published is
-            # rechecked like a refresh, so nothing depends on being found again.
-            paths = retained_paths(previous_records, paths)
+        # A partial discover search rechecks everything already published, so
+        # nothing depends on being found again. Reconcile trusts search only.
+        paths = retained_paths(previous_records if effective_mode == "discover" else [], paths)
     if checkpoint:
         for stage in checkpoint.payload["stages"].values():
             diagnostics.extend(stage["diagnostics"])
@@ -1161,10 +1173,16 @@ def build_candidate(*, api: GitHubAPI, config: dict[str, Any], mode: str, genera
     report("phase_end", phase="repository_validation", repositories=len(completed))
     # Futures may complete in any order. Merge only by source order so records
     # and diagnostics remain byte-for-byte deterministic.
+    skipped_errors = 0
     for repository_name in sorted(completed):
         repository_records, repository_diagnostics = completed[repository_name]
         records.update(repository_records)
         diagnostics.extend(repository_diagnostics)
+        # Discover leaves a never published package out when it cannot be read;
+        # a later run finds it again. A published one still blocks publication.
+        if mode == "discover" and all(identity in repository_records or prior is None
+                                      for _, identity, prior in full_jobs[repository_name][1]):
+            skipped_errors += sum(item["kind"] == "scan_error" for item in repository_diagnostics)
     if effective_mode == "reconcile":
         for identity, record in list(records.items()):
             if identity in discovered:
@@ -1193,7 +1211,7 @@ def build_candidate(*, api: GitHubAPI, config: dict[str, Any], mode: str, genera
                 f"{previous_available} to {current_available}; preserving the last-known-good index"
             ),
         })
-    complete = not any(item["kind"] == "scan_error" for item in diagnostics)
+    complete = sum(item["kind"] == "scan_error" for item in diagnostics) == skipped_errors
     candidate_path_identities = sorted(
         record_identity(repository, package_path)
         for repository, package_paths in paths.items()

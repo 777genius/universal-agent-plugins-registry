@@ -13,7 +13,8 @@ or source of reviewed short names.
 Code Search cannot cover the whole corpus within one run. Daily discover stops
 searching at 80% of the acquisition budget, keeps every published record, and
 starts the next day from another manifest size band. Reconcile still requires
-full coverage. Whole workflow runs are serialized, so a queued refresh waits for
+full coverage. In discover, a read error on a never published package only leaves
+it out of that snapshot. Whole workflow runs are serialized, so a queued refresh waits for
 a running discover.
 
 The scan job receives only GitHub's read-only job token. It never receives a
