@@ -13,12 +13,6 @@
       "paths": [
         "plugins"
       ]
-    },
-    {
-      "repository": "AL-Global-Org/martllm-claude-plugin",
-      "paths": [
-        "agent-plugins/martllm"
-      ]
     }
   ]
 }

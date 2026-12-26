@@ -197,8 +197,9 @@ def acquisition_payload(value, queries, maximum_size, partial_query=None):
             seen.add(identity)
         diagnostics(stage["diagnostics"])
     if value["complete"]:
-        check(set(value["stages"]) == set(queries) and all(not stage["queue"] or query == partial_query
-              for query, stage in value["stages"].items()), "unfinished acquisition")
+        # Only a partial (daily discover) search may leave intervals unsearched.
+        check(set(value["stages"]) == set(queries) and (partial_query is not None or all(
+              not stage["queue"] for stage in value["stages"].values())), "unfinished acquisition")
 
 
 class DiscoveryCheckpoint:

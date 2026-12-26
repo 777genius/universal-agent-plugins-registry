@@ -117,6 +117,34 @@ class DiscoveryCheckpointTests(unittest.TestCase):
                         self.assertEqual(candidate["records"], previous)
                         self.assertIn("scan_error", [item["kind"] for item in diagnostics])
 
+    def test_unanswered_search_fails_only_outside_daily_discover(self):
+        # Red if one query GitHub cannot answer fails the daily discover, or if
+        # reconcile accepts it and could drop records it did not search for.
+        with tempfile.TemporaryDirectory() as temporary:
+            arguments = package_fixture(Path(temporary), ["plugins/new"])
+            api = arguments["api"]
+            config = {**arguments["config"], "seeds": [{"repository": "gone/repo", "paths": ["plugins"]}]}
+            original = api.get
+
+            def unanswered(path, parameters=None):
+                response = original(path, parameters)
+                if "repo:gone/repo" in parameters.get("q", "") if parameters else False:
+                    return {**response, "total_count": 0, "incomplete_results": True, "items": []}
+                return response
+
+            api.get = unanswered
+            directory = Path(temporary) / "checkpoint"
+            checkpoint = self.checkpoint(directory, config=config)
+            builder.acquire_candidate(api=api, config=config, mode="discover", previous_records=[],
+                                      checkpoint=checkpoint)
+            resumed = self.checkpoint(directory, config=config)
+            candidate, _ = builder.build_candidate(**{**arguments, "config": config},
+                                                   checkpoint=resumed, validation_only=True)
+            self.assertTrue(candidate["complete"])
+            self.assertEqual([item["package_path"] for item in candidate["records"]], ["plugins/new"])
+            with self.assertRaisesRegex(builder.DiscoveryError, "incomplete"):
+                builder.acquire_candidate(api=api, config=config, mode="reconcile", previous_records=[])
+
     def test_case_only_path_variants_stay_one_package(self):
         # Red if a case-only rename or two spellings in search results put two
         # paths with one record identity into the same build.
