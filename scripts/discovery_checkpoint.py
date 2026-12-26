@@ -20,6 +20,9 @@ MAX_ENTRIES = 10_000
 # pre-validation candidates. They outnumber published records (about 2.5x
 # in production) and grow with the public corpus, so they get their own bound.
 MAX_CANDIDATES = 25_000
+# Share of the acquisition wall budget after which discover stops searching and
+# publishes what it has. The rest is margin for the partition in flight.
+SEARCH_BUDGET_SHARE = 0.8
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 MANIFEST = re.compile(r"^(?:[A-Za-z0-9._-]+/)*plugin\.json$")
@@ -145,7 +148,7 @@ def atomic_json(path, value):
             os.unlink(temporary)
 
 
-def acquisition_payload(value, queries, maximum_size):
+def acquisition_payload(value, queries, maximum_size, partial_query=None):
     keys(value, {"complete", "refresh_paths", "stages"})
     check(type(value["complete"]) is bool, "invalid completion")
     check(type(value["refresh_paths"]) is dict and len(value["refresh_paths"]) <= MAX_ENTRIES, "invalid refresh paths")
@@ -194,7 +197,8 @@ def acquisition_payload(value, queries, maximum_size):
             seen.add(identity)
         diagnostics(stage["diagnostics"])
     if value["complete"]:
-        check(set(value["stages"]) == set(queries) and all(not stage["queue"] for stage in value["stages"].values()), "unfinished acquisition")
+        check(set(value["stages"]) == set(queries) and all(not stage["queue"] or query == partial_query
+              for query, stage in value["stages"].items()), "unfinished acquisition")
 
 
 class DiscoveryCheckpoint:
@@ -206,6 +210,9 @@ class DiscoveryCheckpoint:
         for seed in config["seeds"] if queries else []:
             queries.extend(config["query"] + " repo:" + seed["repository"] + (" path:" + prefix if prefix else "") for prefix in seed["paths"] or [""])
         self.queries = list(dict.fromkeys(queries))
+        # Only the global discover search may end with intervals still queued.
+        # Seeds, bootstrap coverage of them and reconcile stay exhaustive.
+        self.partial_query = config["query"] if effective == "discover" else None
         self.maximum_size = config["maximum_file_size"]
         self.binding = {"implementation": implementation_digest(root), "source_commit": os.environ.get("GITHUB_SHA"), "config": sha256_digest(canonical_json(config)), "mode": mode,
                         "refresh_previous": sha256_digest(canonical_json(previous_records)) if effective == "refresh" else None}
@@ -217,7 +224,7 @@ class DiscoveryCheckpoint:
                 check(generated_at == envelope["generated_at"], "generated_at changed")
             self.generated_at = envelope["generated_at"]
             self.payload = envelope["payload"]
-            acquisition_payload(self.payload, self.queries, self.maximum_size)
+            acquisition_payload(self.payload, self.queries, self.maximum_size, self.partial_query)
         else:
             self.generated_at = generated_at or self.now.strftime("%Y-%m-%dT%H:%M:%SZ")
             self.payload = {"complete": False, "refresh_paths": {}, "stages": {}}
@@ -264,8 +271,19 @@ class DiscoveryCheckpoint:
         return {"checkpoint_schema_version": 1, "kind": kind, "generated_at": self.generated_at,
                 "binding": binding, "payload": payload, "payload_digest": sha256_digest(canonical_json(payload))}
 
+    def search_closed(self):
+        """True once the partial search must not issue further requests."""
+        if self.payload["complete"]:
+            return True
+        # Written by run_discovery_slice.sh and retained across slices and reruns.
+        clock = self.directory / "phase-acquire-started"
+        budget = os.environ.get("PHASE_BUDGET_MINUTES")
+        if not budget or not clock.is_file():
+            return False
+        return time.time() - int(clock.read_text()) >= int(budget) * 60 * SEARCH_BUDGET_SHARE
+
     def save_acquisition(self):
-        acquisition_payload(self.payload, self.queries, self.maximum_size)
+        acquisition_payload(self.payload, self.queries, self.maximum_size, self.partial_query)
         atomic_json(self.path, self.envelope("acquisition", self.binding, self.payload))
 
     def start_validation(self, context, validate_records, repositories):

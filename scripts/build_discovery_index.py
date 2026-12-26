@@ -83,6 +83,10 @@ CODE_SEARCH_REQUEST_INTERVAL_SECONDS = 6.5
 REPOSITORY_GRAPHQL_BATCH = 50
 SEARCH_STABILITY_ATTEMPTS = 3
 SEARCH_PARTITION_MAX = 90
+# Lower bounds of the manifest size bands one discover run may start from. They
+# are spaced by observed result density so that rotating the start reaches every
+# band within len() days. Spacing affects only scan order, never coverage.
+SEARCH_BAND_STARTS = (0, 257, 385, 449, 513, 577, 641, 705, 769, 897, 1025, 1153, 1281, 1537, 1793, 2049, 4097)
 DEFAULT_REPOSITORY_WORKERS = 8
 MAX_REPOSITORY_WORKERS = 16
 MAX_DIAGNOSTIC_ERROR_CHARS = 4096
@@ -321,18 +325,29 @@ def search_code_page(api: GitHubAPI, query: str, page: int, work_budget=None) ->
     })
 
 
+def rotated_search_bands(maximum_size: int, generated_at: str) -> list[list[int]]:
+    starts = [start for start in SEARCH_BAND_STARTS if start <= maximum_size]
+    bands = [[low, high - 1] for low, high in zip(starts, starts[1:] + [maximum_size + 1])]
+    # A stride of 7 puts consecutive days far apart and still visits every band.
+    offset = parse_timestamp(generated_at, "generated_at").toordinal() * 7 % len(bands)
+    return bands[offset:] + bands[:offset]
+
+
 def discover_search_items(api: GitHubAPI, base_query: str, maximum_size: int,
                           progress: ProgressReporter | None = None,
                           checkpoint: DiscoveryCheckpoint | None = None,
-                          work_budget: WorkBudget | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                          work_budget: WorkBudget | None = None, *,
+                          partial: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     report = progress or (lambda *args, **kwargs: None)
     queue = [(0, maximum_size)]
+    if checkpoint and partial:
+        queue = [tuple(band) for band in rotated_search_bands(maximum_size, checkpoint.generated_at)]
     partitions: list[dict[str, Any]] = []
     items: dict[tuple[str, str], dict[str, Any]] = {}
     stage = None
     if checkpoint:
         stage = checkpoint.payload["stages"].setdefault(base_query, {
-            "queue": [[0, maximum_size]], "partitions": [], "items": [], "diagnostics": [],
+            "queue": [list(interval) for interval in queue], "partitions": [], "items": [], "diagnostics": [],
         })
         queue = [tuple(interval) for interval in stage["queue"]]
         partitions = list(stage["partitions"])
@@ -345,6 +360,9 @@ def discover_search_items(api: GitHubAPI, base_query: str, maximum_size: int,
             checkpoint.save_acquisition()
 
     while queue:
+        if partial and checkpoint and checkpoint.search_closed():
+            report("search_stopped", pending=len(queue), completed=len(partitions), candidates=len(items))
+            break
         if work_budget:
             work_budget.check()
         minimum, maximum = queue[0]
@@ -773,6 +791,31 @@ def candidate_paths(items: list[dict[str, Any]]) -> tuple[dict[str, set[str]], l
     return result, diagnostics
 
 
+def retained_paths(previous_records: list[dict[str, Any]], found: dict[str, set[str]]) -> dict[str, set[str]]:
+    """Published and found paths, one repository key and one path per record identity.
+
+    A spelling that only search reports replaces the published one, so a
+    case-only rename never yields two packages with the same identity.
+    """
+    names: dict[str, str] = {}
+    spelled: dict[str, tuple[str, str]] = {}
+    for record in previous_records:
+        name = names.setdefault(record["repository"].casefold(), record["repository"])
+        spelled[record_identity(name, record["package_path"])] = (name, record["package_path"])
+    variants: dict[str, tuple[str, set[str]]] = {}
+    for repository, package_paths in found.items():
+        name = names.setdefault(repository.casefold(), repository)
+        for path in package_paths:
+            variants.setdefault(record_identity(name, path), (name, set()))[1].add(path)
+    for identity, (name, spellings) in variants.items():
+        if identity not in spelled or spelled[identity][1] not in spellings:
+            spelled[identity] = (name, min(spellings))
+    paths: dict[str, set[str]] = {}
+    for name, path in spelled.values():
+        paths.setdefault(name, set()).add(path)
+    return paths
+
+
 def scan_repository(repository_name: str, state: dict[str, Any],
                     pending: list[tuple[str, str, dict[str, Any] | None]], generated_at: str,
                     reviewed: dict[tuple[str, str, str], str], mirror_root: Path | None,
@@ -828,12 +871,11 @@ def acquire_candidate(*, api, config, mode, previous_records, progress=None, che
     partitions: list[dict[str, Any]] = []
     diagnostics: list[dict[str, str]] = []
     if effective_mode == "refresh":
-        paths: dict[str, set[str]] = {}
-        for record in previous_records:
-            paths.setdefault(record["repository"], set()).add(record["package_path"])
+        paths = retained_paths(previous_records, {})
     else:
         report("phase_start", phase="global_search")
-        items, partitions = discover_search_items(api, config["query"], config["maximum_file_size"], progress, checkpoint, work_budget)
+        items, partitions = discover_search_items(api, config["query"], config["maximum_file_size"], progress,
+                                                  checkpoint, work_budget, partial=effective_mode == "discover")
         report("phase_end", phase="global_search", candidates=len(items), partitions=len(partitions))
         by_identity = {(item["repository"].casefold(), item["manifest_path"].casefold()): item for item in items}
         for seed in config["seeds"]:
@@ -850,6 +892,9 @@ def acquire_candidate(*, api, config, mode, previous_records, progress=None, che
         items = [by_identity[key] for key in sorted(by_identity)]
         partitions.sort(key=lambda item: (item["query"], item["size_min"], item["size_max"]))
         paths, diagnostics = candidate_paths(items)
+        # A partial discover search rechecks everything already published, so
+        # nothing depends on being found again. Reconcile trusts search only.
+        paths = retained_paths(previous_records if effective_mode == "discover" else [], paths)
     if checkpoint:
         for stage in checkpoint.payload["stages"].values():
             diagnostics.extend(stage["diagnostics"])
@@ -1128,10 +1173,16 @@ def build_candidate(*, api: GitHubAPI, config: dict[str, Any], mode: str, genera
     report("phase_end", phase="repository_validation", repositories=len(completed))
     # Futures may complete in any order. Merge only by source order so records
     # and diagnostics remain byte-for-byte deterministic.
+    skipped_errors = 0
     for repository_name in sorted(completed):
         repository_records, repository_diagnostics = completed[repository_name]
         records.update(repository_records)
         diagnostics.extend(repository_diagnostics)
+        # Discover leaves a never published package out when it cannot be read;
+        # a later run finds it again. A published one still blocks publication.
+        if mode == "discover" and all(identity in repository_records or prior is None
+                                      for _, identity, prior in full_jobs[repository_name][1]):
+            skipped_errors += sum(item["kind"] == "scan_error" for item in repository_diagnostics)
     if effective_mode == "reconcile":
         for identity, record in list(records.items()):
             if identity in discovered:
@@ -1160,7 +1211,7 @@ def build_candidate(*, api: GitHubAPI, config: dict[str, Any], mode: str, genera
                 f"{previous_available} to {current_available}; preserving the last-known-good index"
             ),
         })
-    complete = not any(item["kind"] == "scan_error" for item in diagnostics)
+    complete = sum(item["kind"] == "scan_error" for item in diagnostics) == skipped_errors
     candidate_path_identities = sorted(
         record_identity(repository, package_path)
         for repository, package_paths in paths.items()

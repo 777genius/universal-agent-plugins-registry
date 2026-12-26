@@ -58,6 +58,88 @@ class DiscoveryCheckpointTests(unittest.TestCase):
         return DiscoveryCheckpoint(directory, root=ROOT, config=kwargs.pop("config", CONFIG),
             mode=kwargs.pop("mode", "discover"), generated_at=kwargs.pop("generated_at", STAMP), now=kwargs.pop("now", NOW), **kwargs)
 
+    def test_expired_discover_search_publishes_retained_and_found_packages(self):
+        # Red if an unfinished search fails the run, drops or stales published
+        # records, searches again during validation, or loosens reconcile.
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.dict("os.environ", {"PHASE_BUDGET_MINUTES": "300"}):
+            root = Path(temporary)
+            arguments = package_fixture(root, ["plugins/new", "plugins/old"])
+            api, config = arguments["api"], {**arguments["config"], "maximum_file_size": 1000}
+            published = builder.build_candidate(**{**arguments, "config": config})[0]["records"]
+            old = next(item for item in published if item["package_path"] == "plugins/old")
+            api.hits = [("Owner/Repo", "plugins/new/plugin.json")]
+            searched = []
+            clock = root / "checkpoint" / "phase-acquire-started"
+            clock.parent.mkdir()
+            clock.write_text(f"{int(time.time())}\n")
+            original = api.get
+
+            def expire_after_first_band(path, parameters=None):
+                searched.append(parameters["q"])
+                clock.write_text(f"{int(time.time()) - 240 * 60}\n")
+                return original(path, parameters)
+
+            api.get = expire_after_first_band
+            arguments = {**arguments, "config": config, "previous_records": [old]}
+            checkpoint = self.checkpoint(clock.parent, config=config, previous_records=[old])
+            builder.acquire_candidate(api=api, config=config, mode="discover", previous_records=[old],
+                                      checkpoint=checkpoint)
+            resumed = self.checkpoint(clock.parent, config=config, previous_records=[old])
+            candidate, _ = builder.build_candidate(**arguments, checkpoint=resumed, validation_only=True)
+            self.assertEqual(len(searched), 1)
+            self.assertTrue(candidate["complete"])
+            self.assertEqual(len(candidate["partitions"]), 1)
+            self.assertEqual({item["package_path"]: item["availability"] for item in candidate["records"]},
+                             {"plugins/new": "available", "plugins/old": "available"})
+            with self.assertRaisesRegex(ValueError, "unfinished acquisition"):
+                discovery_checkpoint.acquisition_payload(resumed.payload, resumed.queries, 1000)
+
+    def test_discover_read_error_blocks_publication_only_for_published_packages(self):
+        # Red if one unreadable new repository blocks publication, or if a
+        # failed recheck of a published package or another mode is tolerated.
+        with tempfile.TemporaryDirectory() as temporary:
+            arguments = package_fixture(Path(temporary), ["plugins/new", "plugins/old"])
+            published = builder.build_candidate(**arguments)[0]["records"]
+            old = next(item for item in published if item["package_path"] == "plugins/old")
+            stale = {**old, "revision": "b" * 40}
+
+            def unreadable(repository, state, pending, *args):
+                return {}, [{"kind": "scan_error", "repository": repository, "path": "", "error": "read failed"}]
+
+            with mock.patch.object(builder, "scan_repository", unreadable):
+                for mode, previous, expected in (("discover", [], True), ("discover", [stale], False),
+                                                 ("reconcile", [], False), ("refresh", [], False)):
+                    with self.subTest(mode=mode, published=bool(previous)):
+                        candidate, diagnostics = builder.build_candidate(
+                            **{**arguments, "mode": mode, "previous_records": previous})
+                        self.assertEqual(candidate["complete"], expected)
+                        self.assertEqual(candidate["records"], previous)
+                        self.assertIn("scan_error", [item["kind"] for item in diagnostics])
+
+    def test_case_only_path_variants_stay_one_package(self):
+        # Red if a case-only rename or two spellings in search results put two
+        # paths with one record identity into the same build.
+        published = [{"repository": "owner/repo", "package_path": "plugins/Demo"}]
+        for found, expected in (({"Owner/Repo": {"plugins/demo"}}, "plugins/demo"),
+                                ({"owner/repo": {"plugins/demo", "plugins/Demo"}}, "plugins/Demo"),
+                                ({}, "plugins/Demo")):
+            with self.subTest(found=found):
+                self.assertEqual(builder.retained_paths(published, found), {"owner/repo": {expected}})
+        self.assertEqual(builder.retained_paths([], {"owner/repo": {"a", "A"}}), {"owner/repo": {"A"}})
+
+    def test_rotated_search_bands_cover_all_sizes_and_every_start(self):
+        starts = set()
+        for day in range(len(builder.SEARCH_BAND_STARTS)):
+            bands = builder.rotated_search_bands(1 << 20, (NOW + timedelta(days=day)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            starts.add(bands[0][0])
+            cursor = 0
+            for low, high in sorted(bands):
+                self.assertEqual(low, cursor)
+                cursor = high + 1
+            self.assertEqual(cursor, (1 << 20) + 1)
+        self.assertEqual(starts, set(builder.SEARCH_BAND_STARTS))
+
     def test_head_metadata_and_unavailability_are_frozen_across_validation_yield(self):
         # Red if resumed slices re-resolve heads or repeat completed validation.
         names = ["first/repo", "second/repo", "third/repo"]
@@ -264,7 +346,7 @@ class DiscoveryCheckpointTests(unittest.TestCase):
             checkpoint_dir = root / "checkpoint"
             failed_args = {**arguments, "mirror_root": root / "absent"}
             incomplete = builder.build_candidate(**failed_args, checkpoint=self.checkpoint(checkpoint_dir))
-            self.assertFalse(incomplete[0]["complete"])
+            self.assertTrue(incomplete[0]["complete"])  # never published: discover skips it
             self.assertEqual(json.loads((checkpoint_dir / "validation.json").read_bytes())["payload"]["results"], {})
             actual = builder.build_candidate(**arguments, checkpoint=self.checkpoint(checkpoint_dir))
             self.assertEqual(canonical_json(actual[0]), canonical_json(expected[0]))
@@ -766,7 +848,7 @@ class DiscoveryCheckpointTests(unittest.TestCase):
                 return make_record(repository, state, path, *args)
             with mock.patch.object(builder, "make_record", side_effect=transient) as retried:
                 incomplete = builder.build_candidate(**arguments, checkpoint=self.checkpoint(checkpoint_dir, config=arguments["config"]), validation_only=True)
-            self.assertFalse(incomplete[0]["complete"])
+            self.assertTrue(incomplete[0]["complete"])  # never published: discover skips it
             self.assertEqual([call.args[2] for call in retried.call_args_list], [paths[2], paths[4]])
             with mock.patch.object(builder, "make_record", wraps=make_record) as resumed:
                 actual = builder.build_candidate(**arguments, checkpoint=self.checkpoint(checkpoint_dir, config=arguments["config"]), validation_only=True)
@@ -791,7 +873,7 @@ class DiscoveryCheckpointTests(unittest.TestCase):
                 builder.build_candidate(**arguments, checkpoint=self.checkpoint(checkpoint_dir, config=arguments["config"]))
             with mock.patch.object(builder, "PinnedRepository", side_effect=build_bridges.BridgeError("transient fixture fetch")):
                 failed = builder.build_candidate(**arguments, checkpoint=self.checkpoint(checkpoint_dir, config=arguments["config"]), validation_only=True)
-            self.assertFalse(failed[0]["complete"])
+            self.assertTrue(failed[0]["complete"])  # never published: discover skips it
             saved = json.loads((checkpoint_dir / "validation.json").read_bytes())["payload"]["results"]["owner/repo"]
             self.assertEqual(set(dict(saved["records"])), {"owner/repo\x00"})
             with mock.patch.object(builder, "make_record", wraps=make_record) as resumed:
@@ -812,7 +894,7 @@ class DiscoveryCheckpointTests(unittest.TestCase):
                 "kind": "scan_error", "repository": "owner/repo", "path": paths[1], "error": "transient fixture source failure",
             }])):
                 failed = builder.build_candidate(**arguments, checkpoint=self.checkpoint(checkpoint_dir, config=arguments["config"]))
-            self.assertFalse(failed[0]["complete"])
+            self.assertTrue(failed[0]["complete"])  # never published: discover skips it
             saved = json.loads((checkpoint_dir / "validation.json").read_bytes())["payload"]["results"]["owner/repo"]
             self.assertEqual(set(dict(saved["records"])), {"owner/repo\x00" + paths[0]})
             self.assertFalse(saved["complete"])
@@ -917,7 +999,7 @@ class DiscoveryCheckpointTests(unittest.TestCase):
                 self.assertEqual(canonical_json(result[1]), canonical_json(expected[1]))
             with mock.patch.object(builder, "scan_repository", side_effect=RuntimeError("z" * 70_000)):
                 incomplete = builder.build_candidate(**arguments)
-            self.assertFalse(incomplete[0]["complete"])
+            self.assertTrue(incomplete[0]["complete"])  # never published: discover skips it
             self.assertEqual(incomplete[1][0]["kind"], "scan_error")
             self.assertEqual(len(incomplete[1][0]["error"]), builder.MAX_DIAGNOSTIC_ERROR_CHARS)
 

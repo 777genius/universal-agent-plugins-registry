@@ -7,8 +7,15 @@ or source of reviewed short names.
 `.github/workflows/discovery-index.yml` runs three bounded schedules:
 
 - every six hours: refresh known source heads and availability;
-- daily: discover new public `plugin.json` paths;
+- daily: recheck published sources and discover new public `plugin.json` paths;
 - weekly: reconcile removed, renamed, transferred, or missed sources.
+
+Code Search cannot cover the whole corpus within one run. Daily discover stops
+searching at 80% of the acquisition budget, keeps every published record, and
+starts the next day from another manifest size band. Reconcile still requires
+full coverage. In discover, a read error on a never published package only leaves
+it out of that snapshot. Whole workflow runs are serialized, so a queued refresh waits for
+a running discover.
 
 The scan job receives only GitHub's read-only job token. It never receives a
 signing or publishing secret and never executes acquired package content. The

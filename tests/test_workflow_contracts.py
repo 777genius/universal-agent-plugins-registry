@@ -1192,9 +1192,9 @@ sys.modules['catalog_process_isolation']=module
         workflow = load(DISCOVERY_INDEX)
         # Only the six-hour scheduled refresh coalesces; all signing-capable
         # push, daily/weekly and manual runs retain their own identity.
-        self.assertEqual(workflow["concurrency"]["queue"], "single")
+        self.assertEqual(workflow["concurrency"]["queue"], "max")
         self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
-        self.assertIn("github.run_id", workflow["concurrency"]["group"])
+        self.assertEqual(workflow["concurrency"]["group"], "discovery-current")
         self.assertEqual(
             {entry["cron"] for entry in workflow["on"]["schedule"]},
             {"17 */6 * * *", "43 2 * * *", "11 3 * * 0"},
