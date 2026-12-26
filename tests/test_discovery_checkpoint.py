@@ -58,6 +58,55 @@ class DiscoveryCheckpointTests(unittest.TestCase):
         return DiscoveryCheckpoint(directory, root=ROOT, config=kwargs.pop("config", CONFIG),
             mode=kwargs.pop("mode", "discover"), generated_at=kwargs.pop("generated_at", STAMP), now=kwargs.pop("now", NOW), **kwargs)
 
+    def test_expired_discover_search_publishes_retained_and_found_packages(self):
+        # Red if an unfinished search fails the run, drops or stales published
+        # records, searches again during validation, or loosens reconcile.
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.dict("os.environ", {"PHASE_BUDGET_MINUTES": "300"}):
+            root = Path(temporary)
+            arguments = package_fixture(root, ["plugins/new", "plugins/old"])
+            api, config = arguments["api"], {**arguments["config"], "maximum_file_size": 1000}
+            published = builder.build_candidate(**{**arguments, "config": config})[0]["records"]
+            old = next(item for item in published if item["package_path"] == "plugins/old")
+            api.hits = [("Owner/Repo", "plugins/new/plugin.json")]
+            searched = []
+            clock = root / "checkpoint" / "phase-acquire-started"
+            clock.parent.mkdir()
+            clock.write_text(f"{int(time.time())}\n")
+            original = api.get
+
+            def expire_after_first_band(path, parameters=None):
+                searched.append(parameters["q"])
+                clock.write_text(f"{int(time.time()) - 240 * 60}\n")
+                return original(path, parameters)
+
+            api.get = expire_after_first_band
+            arguments = {**arguments, "config": config, "previous_records": [old]}
+            checkpoint = self.checkpoint(clock.parent, config=config, previous_records=[old])
+            builder.acquire_candidate(api=api, config=config, mode="discover", previous_records=[old],
+                                      checkpoint=checkpoint)
+            resumed = self.checkpoint(clock.parent, config=config, previous_records=[old])
+            candidate, _ = builder.build_candidate(**arguments, checkpoint=resumed, validation_only=True)
+            self.assertEqual(len(searched), 1)
+            self.assertTrue(candidate["complete"])
+            self.assertEqual(len(candidate["partitions"]), 1)
+            self.assertEqual({item["package_path"]: item["availability"] for item in candidate["records"]},
+                             {"plugins/new": "available", "plugins/old": "available"})
+            with self.assertRaisesRegex(ValueError, "unfinished acquisition"):
+                discovery_checkpoint.acquisition_payload(resumed.payload, resumed.queries, 1000)
+
+    def test_rotated_search_bands_cover_all_sizes_and_every_start(self):
+        starts = set()
+        for day in range(len(builder.SEARCH_BAND_STARTS)):
+            bands = builder.rotated_search_bands(1 << 20, (NOW + timedelta(days=day)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+            starts.add(bands[0][0])
+            cursor = 0
+            for low, high in sorted(bands):
+                self.assertEqual(low, cursor)
+                cursor = high + 1
+            self.assertEqual(cursor, (1 << 20) + 1)
+        self.assertEqual(starts, set(builder.SEARCH_BAND_STARTS))
+
     def test_head_metadata_and_unavailability_are_frozen_across_validation_yield(self):
         # Red if resumed slices re-resolve heads or repeat completed validation.
         names = ["first/repo", "second/repo", "third/repo"]
