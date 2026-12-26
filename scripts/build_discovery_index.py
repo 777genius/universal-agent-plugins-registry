@@ -337,7 +337,7 @@ def discover_search_items(api: GitHubAPI, base_query: str, maximum_size: int,
                           progress: ProgressReporter | None = None,
                           checkpoint: DiscoveryCheckpoint | None = None,
                           work_budget: WorkBudget | None = None, *,
-                          partial: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                          partial: bool = False, skip_unanswered: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     report = progress or (lambda *args, **kwargs: None)
     queue = [(0, maximum_size)]
     if checkpoint and partial:
@@ -353,9 +353,13 @@ def discover_search_items(api: GitHubAPI, base_query: str, maximum_size: int,
         partitions = list(stage["partitions"])
         items = {(item["repository"].casefold(), item["manifest_path"].casefold()): item for item in stage["items"]}
 
+    # Intervals GitHub could not answer stay recorded as unsearched, so a
+    # daily discover never fails on one of them and a resume retries them.
+    unanswered: list[tuple[int, int]] = []
+
     def save_progress():
         if stage is not None:
-            stage.update({"queue": [list(interval) for interval in queue], "partitions": partitions,
+            stage.update({"queue": [list(interval) for interval in unanswered + queue], "partitions": partitions,
                           "items": [items[key] for key in sorted(items)]})
             checkpoint.save_acquisition()
 
@@ -372,7 +376,12 @@ def discover_search_items(api: GitHubAPI, base_query: str, maximum_size: int,
         first = search_code_page(api, query, 1, work_budget)
         total = first.get("total_count")
         require(type(total) is int and total >= 0, "GitHub code search returned an invalid total_count")
-        require(first.get("incomplete_results") is False, f"GitHub code search is incomplete for {query!r}")
+        if first.get("incomplete_results") is not False:
+            require(partial or skip_unanswered, f"GitHub code search is incomplete for {query!r}")
+            unanswered.append(queue.pop(0))
+            save_progress()
+            report("partition_skipped", size_min=minimum, size_max=maximum, pending=len(queue))
+            continue
         first_items = first.get("items")
         require(isinstance(first_items, list), "GitHub code search items must be an array")
         if total > SEARCH_PARTITION_MAX or len(first_items) >= 100:
@@ -434,7 +443,13 @@ def discover_search_items(api: GitHubAPI, base_query: str, maximum_size: int,
                     work_budget.wait(stability_attempt + 1, time.sleep)
                 else:
                     time.sleep(stability_attempt + 1)
-        require(stable_items is not None, f"search partition {query!r} changed while pages were acquired ({instability})")
+        if stable_items is None:
+            require(partial or skip_unanswered,
+                    f"search partition {query!r} changed while pages were acquired ({instability})")
+            unanswered.append(queue.pop(0))
+            save_progress()
+            report("partition_skipped", size_min=minimum, size_max=maximum, pending=len(queue))
+            continue
         partitions.append({"query": query, "size_min": minimum, "size_max": maximum, "total_count": stable_total})
         for item in stable_items:
             key = (item["repository"].casefold(), item["manifest_path"].casefold())
@@ -883,7 +898,9 @@ def acquire_candidate(*, api, config, mode, previous_records, progress=None, che
             for prefix in seed["paths"] or [""]:
                 scoped_query = seed_query + (" path:" + prefix if prefix else "")
                 report("phase_start", phase="seed_search", repository=seed["repository"])
-                seed_items, seed_partitions = discover_search_items(api, scoped_query, config["maximum_file_size"], progress, checkpoint, work_budget)
+                seed_items, seed_partitions = discover_search_items(
+                    api, scoped_query, config["maximum_file_size"], progress, checkpoint, work_budget,
+                    skip_unanswered=effective_mode == "discover")
                 report("phase_end", phase="seed_search", repository=seed["repository"],
                        candidates=len(seed_items), partitions=len(seed_partitions))
                 partitions.extend(seed_partitions)
