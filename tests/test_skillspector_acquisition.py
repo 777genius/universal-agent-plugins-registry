@@ -23,6 +23,19 @@ from tests.test_skillspector_reports import fixture_repository, git, item
 
 
 class ColdAcquisitionTests(unittest.TestCase):
+    def test_online_blob_fetch_reuses_the_repository_credential(self):
+        # Red if later blob reads go to GitHub anonymously, which GitHub rejects
+        # for busy runners and which left published packages unreadable.
+        credential = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                      "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic fixture"}
+        for origin, expected in ((b"https://github.com/owner/repo.git", credential), (b"/", None)):
+            with self.subTest(origin=origin):
+                repository = mock.Mock(repository="owner/repo", fetch_environment=credential)
+                with mock.patch.object(acquisition, "_run_git", side_effect=[origin, b""]) as run, \
+                     mock.patch.object(acquisition, "_object_inventory", return_value=()):
+                    acquisition._fetch_objects(repository, ["a" * 40], WorkBudget(60), 1024)
+                self.assertEqual(run.call_args.kwargs["extra_env"], expected)
+
     def fixture(self, root, additions=None, *, symlink=False):
         mirrors, selected = fixture_repository(root, symlink=symlink)
         source = root / "source"
