@@ -157,6 +157,8 @@ class PinnedRepository:
         self.repository = repository
         self.revision = revision
         self.work_budget = work_budget
+        # Later blob fetches need the same credential as the first one.
+        self.fetch_environment: dict[str, str] | None = None
         self.temporary = tempfile.TemporaryDirectory(prefix="bridge-git-")
         self.root = Path(self.temporary.name)
         try:
@@ -198,6 +200,7 @@ class PinnedRepository:
             "--depth=1", "--filter=blob:none", "origin", self.revision,
             extra_env=fetch_environment,
         )
+        self.fetch_environment = fetch_environment
         actual = self.git("rev-parse", "FETCH_HEAD^{commit}").decode().strip()
         require(actual == self.revision, f"fetched commit {actual} does not match pinned revision {self.revision}")
 

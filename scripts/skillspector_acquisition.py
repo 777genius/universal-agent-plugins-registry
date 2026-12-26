@@ -70,7 +70,8 @@ def _environment():
         "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "LANG": "C", "LC_ALL": "C"}
 
 
-def _run_git(repository, arguments, budget, *, input_bytes=b"", output_limit=STDERR_BYTES, file_limit=None):
+def _run_git(repository, arguments, budget, *, input_bytes=b"", output_limit=STDERR_BYTES, file_limit=None,
+             extra_env=None):
     """Capture bounded output and kill all Git helpers at the shared deadline."""
     arguments = ["--no-lazy-fetch", *arguments]
     command = ([sys.executable, "-c", LIMITED_GIT, str(file_limit), *arguments]
@@ -81,7 +82,7 @@ def _run_git(repository, arguments, budget, *, input_bytes=b"", output_limit=STD
     with tempfile.TemporaryFile() as input_file:
         input_file.write(input_bytes)
         input_file.seek(0)
-        with subprocess.Popen(command, cwd=repository.root, env=_environment(), stdin=input_file,
+        with subprocess.Popen(command, cwd=repository.root, env={**_environment(), **(extra_env or {})}, stdin=input_file,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as process:
             try:
                 with selectors.DefaultSelector() as selector:
@@ -238,7 +239,9 @@ def _fetch_objects(repository, object_ids, budget, remaining):
     initial_packs = _object_inventory(repository) if online else None
     for attempt in range(3 if online else 1):
         try:
-            _run_git(repository, arguments, budget, input_bytes=input_bytes, file_limit=remaining)
+            # The credential is scoped to github.com and never goes to argv.
+            _run_git(repository, arguments, budget, input_bytes=input_bytes, file_limit=remaining,
+                     extra_env=getattr(repository, "fetch_environment", None) if online else None)
             return
         except BridgeError as error:
             # No retry for missing immutable objects, auth failures, malicious
